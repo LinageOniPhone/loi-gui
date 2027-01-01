@@ -5,8 +5,17 @@
 //! `rune_core::tok` plus hand-rolled chips. Every tab reaches for `kit()` and
 //! `panel()` rather than re-deriving fill/radius/border per call site.
 
-use rune::{El, col};
+use rune::{El, TextStyle, col};
 use rune_kit::Kit;
+
+/// A page-level heading (the app title, "Advanced", a wizard step header):
+/// `rune-kit`'s own `Kit.ty` tops out at `ui_medium` (13/20, see
+/// `rune-kit-core`'s `Type` doc comments) -- there's no headline size in the
+/// shared token set, so this mirrors `opencode`'s own hand-picked `H1`
+/// (`opencode-ui/src/style.rs:19-33`, 17pt/600 weight/24 line height) to get
+/// real size+weight contrast against body/control text, not just a bigger
+/// version of the same style.
+pub const TITLE: TextStyle = TextStyle::new(17.0, 600.0).lh(24.0);
 
 /// This app's one `Kit` instance: OpenCode's *actual* shipped rune-kit theme
 /// (`rune-theme-opencode`), not `Kit::neutral`. `neutral` is a grayscale
@@ -45,4 +54,24 @@ pub fn overlay(k: &Kit, content: El) -> El {
         body.radius(k.radius.lg).fill(k.c.layer_02),
         &k.elevation.floating,
     )
+}
+
+/// A macOS-style source-list sidebar: its own full-height tonal surface
+/// (`bg_base` -- one step lighter than the `bg_deep` window, one step
+/// darker than a `layer_01` content panel), not a bare column of buttons
+/// floating on the same background as the page. Per Apple HIG's sidebar
+/// guidance (a sidebar runs the full window height and is visually its own
+/// material) and the shared depth principle across Material 3, HIG and
+/// Linear's own redesign writeup: in a dark theme, depth comes from a
+/// ladder of *tonal* surfaces, not from stacking drop shadows (dark
+/// materials wash shadows out).
+pub fn sidebar(k: &Kit, content: El) -> El {
+    col()
+        .gap(2.0)
+        .padding(12.0)
+        .h_full()
+        .child(content)
+        .radius(k.radius.lg)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_muted)
 }

@@ -123,6 +123,22 @@ step visibly distinct, and don't force a strict order once jumping between
 sections has real value) and the linear Device -> OS -> Storage -> ... flow
 Raspberry Pi Imager uses for the same kind of "flash an OS image" task.
 
+Depth comes from a ladder of *tonal* surfaces (`bg_deep` window -> `bg_base`
+header/sidebar -> `layer_01` content panel -> `layer_02` nested/active
+state), not drop shadows on ordinary content -- per
+[Apple's HIG on materials and sidebars](https://developer.apple.com/design/human-interface-guidelines/materials)
+("darker materials tend to hide shadows, which reduces depth"; a macOS
+sidebar is its own full-height material, with rounded selected-item
+highlights sized around a 28pt row), Material 3's surface-elevation system
+(higher surfaces get a *lighter tone*, not just a bigger shadow), and
+[Linear's own redesign writeup](https://linear.app/now/how-we-redesigned-the-linear-ui)
+(they explored their whole elevation/hierarchy system in black-and-white
+opacity before adding color, and deliberately restrained how much accent
+color entered the palette). `style::sidebar` is the rail's own surface;
+`style::TITLE` (17pt/600 weight, `opencode`'s own `H1`) is the one hand-
+picked page-heading style `rune-kit`'s `Kit.ty` doesn't otherwise have
+(it tops out at `ui_medium`, 13pt).
+
 ## Rune version pin
 
 Every `rune`/`rune-kit` dependency in `Cargo.toml` must share the exact

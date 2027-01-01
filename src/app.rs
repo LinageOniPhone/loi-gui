@@ -154,7 +154,7 @@ fn beginner_view(s: &AppState, k: &Kit) -> El {
         WizardStep::ALL.len(),
         step.title()
     ))
-    .font(k.ty.ui_medium)
+    .font(style::TITLE)
     .color(k.c.text_base)
     .key("wizard-title");
 
@@ -180,7 +180,9 @@ fn section(k: &Kit, title: &str, key: &'static str, content: El) -> El {
 
 /// One clickable rail entry: the short `rail_label`, bold and accent-colored
 /// when it's the active section, muted otherwise -- no separate
-/// selected/unselected variant struct needed, just two token choices.
+/// selected/unselected variant struct needed, just two token choices. Row
+/// sizing follows Apple HIG's macOS sidebar convention (a "medium" source-
+/// list row is 28pt tall) and its rounded selected-item highlight.
 fn rail_item(k: &Kit, step: WizardStep, active: WizardStep) -> El {
     let is_active = step == active;
     let label = rune_kit::ListRow::new(step.rail_label())
@@ -188,7 +190,7 @@ fn rail_item(k: &Kit, step: WizardStep, active: WizardStep) -> El {
         .build(k)
         .key(format!("adv-rail-{}", step.rail_label()));
     if is_active {
-        label.fill(k.c.layer_02).radius(k.radius.sm)
+        label.fill(k.c.layer_02).radius(k.radius.md)
     } else {
         label
     }
@@ -203,21 +205,24 @@ fn rail_item(k: &Kit, step: WizardStep, active: WizardStep) -> El {
 /// shouldn't force.
 fn advanced_view(s: &AppState, k: &Kit) -> El {
     let step = s.advanced_step;
-    let rail = col()
-        .gap(2.0)
-        .key("adv-rail")
-        .child(
-            text("Advanced")
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .key("adv-title"),
-        )
-        .child(rail_item(k, WizardStep::Board, step))
-        .child(rail_item(k, WizardStep::Rom, step))
-        .child(rail_item(k, WizardStep::Root, step))
-        .child(rail_item(k, WizardStep::Source, step))
-        .child(rail_item(k, WizardStep::Flash, step))
-        .child(rail_item(k, WizardStep::Boot, step));
+    let rail = style::sidebar(
+        k,
+        col()
+            .gap(2.0)
+            .key("adv-rail")
+            .child(
+                text("Advanced")
+                    .font(style::TITLE)
+                    .color(k.c.text_base)
+                    .key("adv-title"),
+            )
+            .child(rail_item(k, WizardStep::Board, step))
+            .child(rail_item(k, WizardStep::Rom, step))
+            .child(rail_item(k, WizardStep::Root, step))
+            .child(rail_item(k, WizardStep::Source, step))
+            .child(rail_item(k, WizardStep::Flash, step))
+            .child(rail_item(k, WizardStep::Boot, step)),
+    );
 
     let content = match step {
         WizardStep::Board => section(k, "Board", "adv-board", board_picker(s, k)),
@@ -249,18 +254,20 @@ fn advanced_view(s: &AppState, k: &Kit) -> El {
 
 pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
     let k = kit();
-    // A flat breadcrumb-style bar (opencode's top bar has no fill of its
-    // own -- it's the same `bg_deep` as the page, separated only by a
-    // hairline), not a solid filled block competing with the real cards
-    // below it for visual weight.
+    // A breadcrumb-style bar, one tonal step above the `bg_deep` window
+    // (per HIG: "a material separates foreground from background" -- in a
+    // dark theme that's a lighter tone, not a shadow, which dark materials
+    // wash out) rather than either a loud filled block or being perfectly
+    // flush with the page.
     let header = row()
         .gap(12.0)
         .padding(14.0)
         .key("header")
+        .fill(k.c.bg_base)
         .border(1.0, k.c.border_muted)
         .child(
             text("LinageOniPhone")
-                .font(k.ty.ui_medium)
+                .font(style::TITLE)
                 .color(k.c.text_base)
                 .key("app-title"),
         )
