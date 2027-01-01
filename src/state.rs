@@ -35,6 +35,16 @@ impl Board {
             Board::D22 => "iPhone X (iPhone10,3 / d22)",
         }
     }
+
+    /// The board's DTB filename (`loi_core::AppleBoard::dtb_name`), needed
+    /// by `download_tab` without pulling in a `loi-core` dependency just for
+    /// this one string.
+    pub fn dtb_name(self) -> &'static str {
+        match self {
+            Board::D221 => "t8015-d221.dtb",
+            Board::D22 => "t8015-d22.dtb",
+        }
+    }
 }
 
 /// Optional root solution to merge into the kernel build. Mirrors `loi
@@ -164,6 +174,8 @@ pub struct AppState {
     /// the same way `flash`/`boot` do.
     pub releases: Option<Result<Vec<loi_cli::release::Release>, String>>,
     pub download: TaskState,
+    /// "Build from source" progress; see `build_tab.rs`.
+    pub build: crate::build_tab::BuildState,
 }
 
 impl Default for AppState {
@@ -181,6 +193,7 @@ impl Default for AppState {
             boot: TaskState::default(),
             releases: None,
             download: TaskState::default(),
+            build: crate::build_tab::BuildState::default(),
         }
     }
 }
