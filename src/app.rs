@@ -234,7 +234,7 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .gap(16.0)
-        .fill(k.c.page)
+        .fill(k.c.bg_deep)
         .child(header)
         .child(col().padding(16.0).gap(16.0).child(body))
 }

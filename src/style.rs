@@ -8,12 +8,15 @@
 use rune::{El, col};
 use rune_kit::Kit;
 
-/// This app's one `Kit` instance. `rune-kit`'s built-in neutral dark theme,
-/// not `opencode`'s own `Pal` (that's their product's exact web palette --
-/// we don't need to match it pixel-for-pixel, just build on the same
-/// component library the way they do).
+/// This app's one `Kit` instance: OpenCode's *actual* shipped rune-kit theme
+/// (`rune-theme-opencode`), not `Kit::neutral`. `neutral` is a grayscale
+/// placeholder with no accent color and identical `bg_deep`/`layer_01` fills
+/// (confirmed in `rune-kit-core`'s own source) -- using it is why this app
+/// looked flat despite already using real `rune-kit` components. This is the
+/// same theme crate `oneios-gui` (a sibling Rune app on this machine) uses to
+/// get its opencode-accurate look.
 pub fn kit() -> Kit {
-    Kit::neutral(true)
+    rune_theme_opencode::kit(true).clone()
 }
 
 /// The generic section container every screen wraps its content in --

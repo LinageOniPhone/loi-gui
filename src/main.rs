@@ -28,7 +28,13 @@ fn main() {
             ("wizard-source", |s| s.wizard_step = state::WizardStep::Source),
             ("wizard-flash", |s| s.wizard_step = state::WizardStep::Flash),
         ],
-        ..AppSpec::new("LinageOniPhone", (480.0, 320.0), AppState::default, app::view)
+        // The actual fonts `style::kit()`'s OpenCode theme was designed
+        // against (Inter + IBM Plex Mono) -- without these the theme's
+        // `k.ty.*` text styles fall back to a system font and don't read the
+        // same way. See `rune_theme_opencode::{FONTS, FAMILIES}`.
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        ..AppSpec::new("LinageOniPhone", (980.0, 640.0), AppState::default, app::view)
     });
     // Let background threads (Flash/Boot/Build/Download) post `AppState`
     // updates from off the UI thread; see app_handle.rs.

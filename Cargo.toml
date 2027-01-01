@@ -17,5 +17,9 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "d76f10546e42156b41f57
 # on, instead of bare rune_core::tok -- see .claude/skills/rune-ui-style/SKILL.md
 # and src/style.rs. Must stay pinned to the exact same URL+rev as `rune` above.
 rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "d76f10546e42156b41f57b42aee556b977b54ec3" }
+# OpenCode's actual shipped rune-kit theme (colors, fonts, icons) -- not a
+# hand-rolled palette. Confirmed present at the same pinned rev as `rune`/
+# `rune-kit` above (anomalyco/rune's `themes/opencode` crate).
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d76f10546e42156b41f57b42aee556b977b54ec3" }
 # Sibling submodule under the same loi-workspace checkout; see README.md.
 loi-cli = { path = "../loi-cli/crates/loi-cli" }

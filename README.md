@@ -96,6 +96,16 @@ in how [anomalyco/opencode](https://github.com/anomalyco/opencode)'s own
 Rune UI styles itself. `src/style.rs` holds the one shared `kit()`/`panel()`
 helper every screen reaches for.
 
+`style::kit()` builds its `Kit` from **`rune-theme-opencode`**
+(`rune_theme_opencode::kit(true)`), OpenCode's own shipped rune-kit theme --
+not `Kit::neutral`, which is a grayscale placeholder with no accent color
+and identical `bg_deep`/`layer_01` fills, and was the reason earlier
+screenshots looked flat. `main.rs` also loads the theme's actual fonts
+(`rune_theme_opencode::{FONTS, FAMILIES}`: Inter + IBM Plex Mono) via
+`AppSpec`, and the window fills with `k.c.bg_deep` so panels (`layer_01`)
+read as visibly raised above it. This mirrors how `oneios-gui`, a sibling
+Rune app on the same OpenCode-derived look, themes itself.
+
 ## Rune version pin
 
 Every `rune`/`rune-kit` dependency in `Cargo.toml` must share the exact
