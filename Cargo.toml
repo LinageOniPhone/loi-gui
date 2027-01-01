@@ -9,6 +9,7 @@ repository = "https://github.com/LinageOniPhone/loi-gui"
 unsafe_code = "forbid"
 
 [dependencies]
+anyhow = "1.0"
 # Pinned to anomalyco/rune's `dev` branch HEAD as of this commit. Every Rune
 # dependency must share this exact git URL and rev -- see README.md.
 rune = { git = "https://github.com/anomalyco/rune", rev = "d76f10546e42156b41f57b42aee556b977b54ec3" }

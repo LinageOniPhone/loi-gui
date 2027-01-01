@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use loi_cli::lineage::Rom;
+use loi_cli::progress::DeviceMode;
 
 /// The two iPhone X variants this project supports. Only `D221` is
 /// confirmed-working end to end per the workspace README/AGENTS.md; `D22`
@@ -122,6 +123,22 @@ impl WizardStep {
     }
 }
 
+/// One `loi-cli` call (`install::run` / `launch::run`, each spawned on its
+/// own thread from a button's `on_press`) running for the Flash or Boot
+/// screen, and what it's reported back so far via `Progress` -> `AppHandle::
+/// update`. `confirm_open` is Flash-only (Boot has nothing destructive to
+/// confirm before running).
+#[derive(Debug, Clone, Default)]
+pub struct TaskState {
+    pub confirm_open: bool,
+    pub running: bool,
+    pub done: bool,
+    pub error: Option<String>,
+    pub log: Vec<String>,
+    /// (label, offset, total) of the partition currently being written, from `Event::Write`.
+    pub write: Option<(String, u64, u64)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub mode: Mode,
@@ -131,10 +148,22 @@ pub struct AppState {
     pub source: BuildSource,
     pub wizard_step: WizardStep,
     /// The loi-workspace root; auto-detected like `loi`'s own `--workspace`
-    /// flag (nearest `loi-workspace.toml` above the current directory). Not
-    /// read yet -- wired up by the Build/DFU-poll/Install phases.
-    #[allow(dead_code)]
+    /// flag (nearest `loi-workspace.toml` above the current directory).
     pub workspace: Option<PathBuf>,
+    /// The phone's live USB mode, as `dfu.rs`'s background poll loop (started
+    /// from `main.rs`) last saw it. `None` means either no poll has landed
+    /// yet, or no `workspace` was found to poll from -- `dfu::panel`
+    /// distinguishes those two for the user instead of showing a
+    /// misleadingly specific phone state.
+    pub device: Option<DeviceMode>,
+    pub flash: TaskState,
+    pub boot: TaskState,
+    /// `download_tab`'s "Download prebuilt" flow: the release list fetch
+    /// (`Ok(vec)` once loaded, `Err(message)` if the GitHub API call failed)
+    /// and, separately, an in-progress asset download reusing `TaskState`
+    /// the same way `flash`/`boot` do.
+    pub releases: Option<Result<Vec<loi_cli::release::Release>, String>>,
+    pub download: TaskState,
 }
 
 impl Default for AppState {
@@ -147,6 +176,11 @@ impl Default for AppState {
             source: BuildSource::default(),
             wizard_step: WizardStep::default(),
             workspace: find_workspace_root(&std::env::current_dir().unwrap_or_default()),
+            device: None,
+            flash: TaskState::default(),
+            boot: TaskState::default(),
+            releases: None,
+            download: TaskState::default(),
         }
     }
 }
