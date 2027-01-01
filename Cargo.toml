@@ -12,3 +12,5 @@ unsafe_code = "forbid"
 # Pinned to anomalyco/rune's `dev` branch HEAD as of this commit. Every Rune
 # dependency must share this exact git URL and rev -- see README.md.
 rune = { git = "https://github.com/anomalyco/rune", rev = "d76f10546e42156b41f57b42aee556b977b54ec3" }
+# Sibling submodule under the same loi-workspace checkout; see README.md.
+loi-cli = { path = "../loi-cli/crates/loi-cli" }
