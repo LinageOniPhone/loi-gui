@@ -9,6 +9,7 @@ mod app;
 mod app_handle;
 mod build_tab;
 mod dfu;
+mod dfu_walkthrough;
 mod download_tab;
 mod install_tab;
 mod state;
@@ -27,6 +28,10 @@ fn main() {
             ("advanced", |s| s.mode = state::Mode::Advanced),
             ("wizard-source", |s| s.wizard_step = state::WizardStep::Source),
             ("wizard-flash", |s| s.wizard_step = state::WizardStep::Flash),
+            ("dfu-walkthrough", |s| {
+                s.wizard_step = state::WizardStep::Flash;
+                s.dfu_walkthrough_open = true;
+            }),
         ],
         // The actual fonts `style::kit()`'s OpenCode theme was designed
         // against (Inter + IBM Plex Mono) -- without these the theme's
@@ -34,7 +39,10 @@ fn main() {
         // same way. See `rune_theme_opencode::{FONTS, FAMILIES}`.
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
-        ..AppSpec::new("LinageOniPhone", (980.0, 640.0), AppState::default, app::view)
+        // Wider than before: Beginner and Advanced both now show a persistent device-status
+        // card beside the main content (see `app.rs::device_status_card`), which needs real
+        // room to avoid cramping the step panel/rail.
+        ..AppSpec::new("LinageOniPhone", (1180.0, 760.0), AppState::default, app::view)
     });
     // Let background threads (Flash/Boot/Build/Download) post `AppState`
     // updates from off the UI thread; see app_handle.rs.

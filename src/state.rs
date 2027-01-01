@@ -186,6 +186,11 @@ pub struct AppState {
     /// distinguishes those two for the user instead of showing a
     /// misleadingly specific phone state.
     pub device: Option<DeviceMode>,
+    /// Whether the DFU-entry walkthrough dialog (`dfu_walkthrough.rs`) is open. Opened
+    /// automatically every time the Flash step is reached while the phone isn't already in DFU
+    /// mode (per the user's "walkthrough each time" ask), and reopenable any time from the
+    /// device status card.
+    pub dfu_walkthrough_open: bool,
     pub flash: TaskState,
     pub boot: TaskState,
     /// `download_tab`'s "Download prebuilt" flow: the release list fetch
@@ -210,6 +215,7 @@ impl Default for AppState {
             advanced_step: WizardStep::default(),
             workspace: find_workspace_root(&std::env::current_dir().unwrap_or_default()),
             device: None,
+            dfu_walkthrough_open: false,
             flash: TaskState::default(),
             boot: TaskState::default(),
             releases: None,

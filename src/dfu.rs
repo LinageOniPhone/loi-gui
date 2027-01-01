@@ -25,7 +25,7 @@ use crate::state::{self, AppState};
 /// guidance text mirrors `loi_cli::launch`'s own DFU-wait messages so the
 /// GUI never contradicts what the CLI would have told you in the same
 /// situation.
-fn describe(device: Option<DeviceMode>) -> (BadgeVariant, &'static str, &'static str) {
+pub(crate) fn describe(device: Option<DeviceMode>) -> (BadgeVariant, &'static str, &'static str) {
     match device {
         None => (
             BadgeVariant::Neutral,

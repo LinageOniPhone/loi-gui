@@ -5,7 +5,7 @@
 //! `rune_core::tok` plus hand-rolled chips. Every tab reaches for `kit()` and
 //! `panel()` rather than re-deriving fill/radius/border per call site.
 
-use rune::{El, TextStyle, col};
+use rune::{El, Spring, TextStyle, col, el, icon, text};
 use rune_kit::Kit;
 
 /// A page-level heading (the app title, "Advanced", a wizard step header):
@@ -40,6 +40,8 @@ pub fn panel(k: &Kit, content: El) -> El {
     col()
         .gap(12.0)
         .padding(16.0)
+        .h_full()
+        .min_h(0.0)
         .child(content)
         .radius(k.radius.lg)
         .fill(k.c.layer_01)
@@ -74,4 +76,34 @@ pub fn sidebar(k: &Kit, content: El) -> El {
         .radius(k.radius.lg)
         .fill(k.c.bg_base)
         .border(1.0, k.c.border_muted)
+}
+
+/// Where one step of a multi-step flow (the Beginner stepper bar, the DFU walkthrough's
+/// numbered list) sits relative to the user's current position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepState {
+    Upcoming,
+    Active,
+    Done,
+}
+
+/// A small numbered circle that fills solid and shows a checkmark once [`StepState::Done`] --
+/// the Material "stepper" convention (each step gets its own indicator, filled in as you
+/// progress), built from this app's own tokens rather than a borrowed widget. `.motion` lets the
+/// fill/border animate (not just snap) as a step's state changes underneath an unchanged key.
+pub fn step_badge(k: &Kit, n: usize, state: StepState) -> El {
+    let filled = state != StepState::Upcoming;
+    let circle = el()
+        .key("badge")
+        .size(22.0, 22.0)
+        .radius(11.0)
+        .center()
+        .fill(if filled { k.c.bg_accent } else { k.c.layer_02 })
+        .border(1.0, if state == StepState::Active { k.c.bg_accent } else { k.c.border_muted })
+        .motion(Spring::SNAPPY);
+    if state == StepState::Done {
+        circle.child(icon(k.glyph.check_small, 12.0).color(k.c.text_inverse))
+    } else {
+        circle.child(text(n.to_string()).font(k.ty.small_medium).color(if filled { k.c.text_inverse } else { k.c.text_muted }))
+    }
 }

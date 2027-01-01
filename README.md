@@ -139,6 +139,34 @@ color entered the palette). `style::sidebar` is the rail's own surface;
 picked page-heading style `rune-kit`'s `Kit.ty` doesn't otherwise have
 (it tops out at `ui_medium`, 13pt).
 
+A horizontal numbered stepper (`app.rs::stepper_bar`, Material's "stepper"
+convention) replaced the old plain "Step N of M" text in Beginner mode, and
+both modes now show a persistent device-status card (`app.rs::
+device_status_card`, a `rune_kit::Card`) beside the step/section content so
+the window's full width is live information, not padding. A DFU-entry
+walkthrough (`dfu_walkthrough.rs`, a real `rune_kit::Dialog` overlay
+composed via `rune_kit::root`) opens automatically every time Flash is
+reached while the phone isn't already in DFU mode, and is reopenable from
+the device card; its six steps are the exact iPhone 8/X DFU sequence
+(ElcomSoft's and Redmondpie's own guides, matching `dfu.rs`'s existing
+single-line guidance broken into one action per step). Content transitions
+(`Transition::offset(...).combined(Transition::opacity())`) animate step/
+section swaps instead of hard-cutting.
+
+One real layout bug worth remembering: `El::h_full()` is a rigid
+`height: 100%` of the parent, **not** flex-grow -- giving it to a non-sole
+child stacked in a `col()`/`row()` alongside fixed-size siblings makes it
+ignore those siblings' space entirely (it was sizing against the *whole*
+parent, not "parent minus my siblings"), silently pushing later siblings
+(here, the wizard's Back/Next row) off the bottom of the window. The fix is
+`El::grow(1.0)` (which the framework's own docs note sets flex-basis to 0
+and enables shrinking) on every element that must share space with fixed
+siblings, paired with `.min_h(0.0)` on it *and* on each nested child that
+also carries `.h_full()`/`.grow()`, since a flex item's default minimum
+content size is "auto" and can otherwise bubble up and force a larger size
+than the available space regardless of `grow`. `h_full()` alone is only
+safe on a container's sole/only child.
+
 ## Rune version pin
 
 Every `rune`/`rune-kit` dependency in `Cargo.toml` must share the exact
