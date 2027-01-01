@@ -1,0 +1,14 @@
+[package]
+name = "loi-gui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/LinageOniPhone/loi-gui"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+# Pinned to anomalyco/rune's `dev` branch HEAD as of this commit. Every Rune
+# dependency must share this exact git URL and rev -- see README.md.
+rune = { git = "https://github.com/anomalyco/rune", rev = "d76f10546e42156b41f57b42aee556b977b54ec3" }
