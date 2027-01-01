@@ -22,8 +22,10 @@ Functional, depending directly on [loi-cli](https://github.com/LinageOniPhone/lo
   button press
 - Flash (`loi_cli::install::run`) and Boot (`loi_cli::launch::run`), each
   with their own confirm modal / progress bar
-- A guided Beginner wizard and a single-screen Advanced dashboard, both over
-  the same `AppState`
+- A guided Beginner wizard (one step at a time) and an Advanced dashboard
+  (a persistent left rail, one section open at a time, every entry always
+  clickable -- not six cards stacked on one scrolling page), both over the
+  same `AppState`
 
 No iPhone hardware or real build/flash run has exercised this GUI yet
 (everything above is verified through the test suite and headless
@@ -105,6 +107,21 @@ screenshots looked flat. `main.rs` also loads the theme's actual fonts
 `AppSpec`, and the window fills with `k.c.bg_deep` so panels (`layer_01`)
 read as visibly raised above it. This mirrors how `oneios-gui`, a sibling
 Rune app on the same OpenCode-derived look, themes itself.
+
+`style::panel` is a flat `layer_01` fill plus a thin `border_muted` ring --
+no drop shadow -- since stacking real elevation (`k.elevation.raised`) on
+every section is what made the page read as a pile of separate floating
+chips. Elevation is reserved for `style::overlay`, used only by things that
+should actually look raised above the page (the Flash confirm modal).
+`app.rs`'s `section()` also puts a section's heading *outside* its panel as
+a quiet muted label, matching `opencode`'s own `Section` shape, instead of
+baking the title into the card.
+
+The Advanced dashboard's rail-plus-single-section layout follows Nielsen
+Norman Group's wizard/tabs guidance (show a step list, keep the current
+step visibly distinct, and don't force a strict order once jumping between
+sections has real value) and the linear Device -> OS -> Storage -> ... flow
+Raspberry Pi Imager uses for the same kind of "flash an OS image" task.
 
 ## Rune version pin
 

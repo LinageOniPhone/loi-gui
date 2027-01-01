@@ -131,6 +131,20 @@ impl WizardStep {
             WizardStep::Boot => "Boot",
         }
     }
+
+    /// Short (1-2 word) label for the Advanced dashboard's rail -- per
+    /// NN/g's "Tabs, Used Right" ("the fewer tabs, the better" / short
+    /// labels), distinct from `title()`'s longer Beginner-wizard phrasing.
+    pub fn rail_label(self) -> &'static str {
+        match self {
+            WizardStep::Board => "Board",
+            WizardStep::Rom => "ROM",
+            WizardStep::Root => "Root",
+            WizardStep::Source => "Source",
+            WizardStep::Flash => "Flash",
+            WizardStep::Boot => "Boot",
+        }
+    }
 }
 
 /// One `loi-cli` call (`install::run` / `launch::run`, each spawned on its
@@ -157,6 +171,12 @@ pub struct AppState {
     pub root: RootChoice,
     pub source: BuildSource,
     pub wizard_step: WizardStep,
+    /// Which section the Advanced dashboard's rail currently shows -- a
+    /// separate cursor from `wizard_step` so jumping around non-linearly in
+    /// Advanced mode (per NN/g: a wizard's forced order isn't right once
+    /// arbitrary step order has "substantial benefit") never disturbs
+    /// Beginner's own linear position.
+    pub advanced_step: WizardStep,
     /// The loi-workspace root; auto-detected like `loi`'s own `--workspace`
     /// flag (nearest `loi-workspace.toml` above the current directory).
     pub workspace: Option<PathBuf>,
@@ -187,6 +207,7 @@ impl Default for AppState {
             root: RootChoice::default(),
             source: BuildSource::default(),
             wizard_step: WizardStep::default(),
+            advanced_step: WizardStep::default(),
             workspace: find_workspace_root(&std::env::current_dir().unwrap_or_default()),
             device: None,
             flash: TaskState::default(),

@@ -166,31 +166,64 @@ fn beginner_view(s: &AppState, k: &Kit) -> El {
         .child(row().gap(8.0).key("wizard-nav").child(back).child(next))
 }
 
+/// `opencode`'s actual `Section` shape: the heading sits *outside* the panel
+/// as a quiet muted label, not inside it -- the card holds only the
+/// interactive content, so a page of several sections reads as one
+/// typography-led list, not a stack of separately-titled boxes.
 fn section(k: &Kit, title: &str, key: &'static str, content: El) -> El {
-    style::panel(
-        k,
-        col()
-            .gap(8.0)
-            .child(text(title).font(k.ty.small_medium).color(k.c.text_muted))
-            .child(content),
-    )
-    .key(key)
+    col()
+        .gap(6.0)
+        .key(key)
+        .child(text(title).font(k.ty.small_medium).color(k.c.text_muted))
+        .child(style::panel(k, content))
 }
 
+/// One clickable rail entry: the short `rail_label`, bold and accent-colored
+/// when it's the active section, muted otherwise -- no separate
+/// selected/unselected variant struct needed, just two token choices.
+fn rail_item(k: &Kit, step: WizardStep, active: WizardStep) -> El {
+    let is_active = step == active;
+    let label = rune_kit::ListRow::new(step.rail_label())
+        .on_press(move |s: &mut AppState| s.advanced_step = step)
+        .build(k)
+        .key(format!("adv-rail-{}", step.rail_label()));
+    if is_active {
+        label.fill(k.c.layer_02).radius(k.radius.sm)
+    } else {
+        label
+    }
+}
+
+/// Advanced mode: a persistent left rail (one entry per `WizardStep`, per
+/// NN/g's "step list" wizard guidance) plus a single section panel for
+/// whichever one is selected -- not all six stacked on one scrolling page.
+/// Unlike Beginner's wizard this rail is non-linear: every entry is always
+/// clickable, since an advanced user jumping straight to Flash or back to
+/// Root is exactly the "arbitrary step order" case NN/g says a strict wizard
+/// shouldn't force.
 fn advanced_view(s: &AppState, k: &Kit) -> El {
-    col()
-        .gap(12.0)
-        .key("advanced-root")
+    let step = s.advanced_step;
+    let rail = col()
+        .gap(2.0)
+        .key("adv-rail")
         .child(
             text("Advanced")
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .key("adv-title"),
         )
-        .child(section(k, "Board", "adv-board", board_picker(s, k)))
-        .child(section(k, "ROM", "adv-rom", rom_picker(s, k)))
-        .child(section(k, "Root", "adv-root", root_picker(s, k)))
-        .child(section(
+        .child(rail_item(k, WizardStep::Board, step))
+        .child(rail_item(k, WizardStep::Rom, step))
+        .child(rail_item(k, WizardStep::Root, step))
+        .child(rail_item(k, WizardStep::Source, step))
+        .child(rail_item(k, WizardStep::Flash, step))
+        .child(rail_item(k, WizardStep::Boot, step));
+
+    let content = match step {
+        WizardStep::Board => section(k, "Board", "adv-board", board_picker(s, k)),
+        WizardStep::Rom => section(k, "ROM", "adv-rom", rom_picker(s, k)),
+        WizardStep::Root => section(k, "Root", "adv-root", root_picker(s, k)),
+        WizardStep::Source => section(
             k,
             "Source",
             "adv-source-screen",
@@ -202,18 +235,29 @@ fn advanced_view(s: &AppState, k: &Kit) -> El {
                 } else {
                     download_tab::screen(s)
                 }),
-        ))
-        .child(section(k, "Flash", "adv-flash", install_tab::flash_screen(s)))
-        .child(section(k, "Boot", "adv-boot", install_tab::boot_screen(s)))
+        ),
+        WizardStep::Flash => section(k, "Flash", "adv-flash", install_tab::flash_screen(s)),
+        WizardStep::Boot => section(k, "Boot", "adv-boot", install_tab::boot_screen(s)),
+    };
+
+    row()
+        .gap(20.0)
+        .key("advanced-root")
+        .child(rail)
+        .child(col().w_full().child(content))
 }
 
 pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
     let k = kit();
+    // A flat breadcrumb-style bar (opencode's top bar has no fill of its
+    // own -- it's the same `bg_deep` as the page, separated only by a
+    // hairline), not a solid filled block competing with the real cards
+    // below it for visual weight.
     let header = row()
         .gap(12.0)
-        .padding(12.0)
+        .padding(14.0)
         .key("header")
-        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted)
         .child(
             text("LinageOniPhone")
                 .font(k.ty.ui_medium)
@@ -233,10 +277,9 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
     col()
         .w_full()
         .h_full()
-        .gap(16.0)
         .fill(k.c.bg_deep)
         .child(header)
-        .child(col().padding(16.0).gap(16.0).child(body))
+        .child(col().padding(20.0).gap(20.0).child(body))
 }
 
 #[cfg(test)]

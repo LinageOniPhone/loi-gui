@@ -20,15 +20,29 @@ pub fn kit() -> Kit {
 }
 
 /// The generic section container every screen wraps its content in --
-/// `opencode`'s `dialog_card` shape (`widgets.rs:207-214`): radius + semantic
-/// fill + a named elevation stack, not an ad hoc one-off
-/// fill/radius/border/padding call. Use for "one logical section of a
-/// screen" (a wizard step's body, a dashboard section, a confirm dialog) --
-/// not for a flagged single item, which is `rune_kit::Card`'s job instead.
+/// `opencode`'s own `Section` shape (a flat `layer_01` fill, a thin outer
+/// ring, no drop shadow): plain inline content gets a quiet border, not a
+/// floating card. Stacking several of these with `k.elevation.raised`'s
+/// shadow on *every one* is what made earlier screenshots look like a pile
+/// of separate floating chips instead of one coherent page -- reserve real
+/// elevation (`raised`/`floating`) for [`overlay`], which actually sits
+/// above the page (a confirm dialog), not for ordinary page content.
 pub fn panel(k: &Kit, content: El) -> El {
+    col()
+        .gap(12.0)
+        .padding(16.0)
+        .child(content)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+}
+
+/// A panel that should read as raised above the page -- an actual overlay
+/// (a confirm modal), not routine section content. See [`panel`].
+pub fn overlay(k: &Kit, content: El) -> El {
     let body = col().gap(12.0).padding(16.0).child(content);
     k.elevate(
-        body.radius(k.radius.lg).fill(k.c.layer_01),
-        &k.elevation.raised,
+        body.radius(k.radius.lg).fill(k.c.layer_02),
+        &k.elevation.floating,
     )
 }

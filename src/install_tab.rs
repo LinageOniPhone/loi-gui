@@ -231,7 +231,7 @@ fn confirm_modal(k: &Kit, board: crate::state::Board) -> El {
         })
         .build(k)
         .key("flash-confirm");
-    style::panel(
+    style::overlay(
         k,
         col()
             .gap(8.0)
