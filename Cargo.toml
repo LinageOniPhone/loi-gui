@@ -13,5 +13,9 @@ anyhow = "1.0"
 # Pinned to anomalyco/rune's `dev` branch HEAD as of this commit. Every Rune
 # dependency must share this exact git URL and rev -- see README.md.
 rune = { git = "https://github.com/anomalyco/rune", rev = "d76f10546e42156b41f57b42aee556b977b54ec3" }
+# rune-kit: the component/token library real Rune apps (anomalyco/opencode) build
+# on, instead of bare rune_core::tok -- see .claude/skills/rune-ui-style/SKILL.md
+# and src/style.rs. Must stay pinned to the exact same URL+rev as `rune` above.
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "d76f10546e42156b41f57b42aee556b977b54ec3" }
 # Sibling submodule under the same loi-workspace checkout; see README.md.
 loi-cli = { path = "../loi-cli/crates/loi-cli" }

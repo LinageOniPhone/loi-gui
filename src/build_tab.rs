@@ -8,13 +8,17 @@
 //! `loi build` runs need ~300 GB of LineageOS sources and a phone to flash
 //! against, so this is verified with a unit test on `apply_event` plus
 //! headless snapshots of hand-built `BuildState`s, not a live build.
+//!
+//! Styled with `rune_kit` (`ListRow` + `Badge` per step, `Callout` for
+//! errors) per `.claude/skills/rune-ui-style/SKILL.md`.
 
 use loi_cli::build::{BuildRequest, Step};
 use loi_cli::progress::{Event, Progress, StepState as Stage};
-use rune::tok::{self, type_};
-use rune::{El, col, el, oklch, row, text};
+use rune::{El, col, text};
+use rune_kit::{Badge, BadgeVariant, Callout, Kit, ListRow};
 
 use crate::state::AppState;
+use crate::style::kit;
 
 /// The 7 canonical steps, in the order `loi build` reports them.
 pub const STEPS: [Step; 7] = [
@@ -150,48 +154,44 @@ fn start(s: &mut AppState) {
     });
 }
 
-fn step_row(t: &rune::tok::Theme, step: Step, status: Option<Stage>) -> El {
-    let gray: rune::Color = oklch(0.6, 0.0, 0.0);
-    let blue: rune::Color = oklch(0.65, 0.18, 250.0);
-    let green: rune::Color = oklch(0.7, 0.18, 145.0);
-    let red: rune::Color = oklch(0.65, 0.2, 25.0);
-    let (color, mark) = match status {
-        None => (gray, "-"),
-        Some(Stage::Started) => (blue, "..."),
-        Some(Stage::Done) => (green, "done"),
-        Some(Stage::Failed) => (red, "FAILED"),
+fn stage_badge(status: Option<Stage>, k: &Kit) -> El {
+    let (variant, label) = match status {
+        None => (BadgeVariant::Neutral, "Not started"),
+        Some(Stage::Started) => (BadgeVariant::Accent, "Running"),
+        Some(Stage::Done) => (BadgeVariant::Success, "Done"),
+        Some(Stage::Failed) => (BadgeVariant::Danger, "Failed"),
     };
-    let dot = el().key("step-dot").size(8.0, 8.0).radius(4.0).fill(color);
-    row()
-        .key(format!("step-{}", step_label(step)))
-        .gap(8.0)
-        .child(dot)
-        .child(text(step_title(step)).font(type_::BODY).color(t.text))
-        .child(text(mark).font(type_::LABEL).color(t.text_secondary))
+    Badge::new(label).variant(variant).build(k)
 }
 
-fn checklist(s: &AppState, t: &rune::tok::Theme) -> El {
-    let mut c = col().gap(4.0).key("build-checklist");
+fn checklist(s: &AppState, k: &Kit) -> El {
+    let mut c = col().gap(2.0).key("build-checklist");
     for step in STEPS {
-        c = c.child(step_row(t, step, s.build.status_of(step)));
+        let status = s.build.status_of(step);
+        c = c.child(
+            ListRow::new(step_title(step))
+                .key(format!("step-{}", step_label(step)))
+                .trailing(stage_badge(status, k))
+                .build(k),
+        );
     }
     c
 }
 
-fn log_pane(s: &AppState, t: &rune::tok::Theme) -> El {
+fn log_pane(s: &AppState, k: &Kit) -> El {
     let mut c = col().gap(1.0).key("build-log");
     if s.build.log.is_empty() {
-        c = c.child(text("No log yet.").color(t.text_secondary));
+        c = c.child(text("No log yet.").font(k.ty.small).color(k.c.text_muted));
     } else {
         for line in &s.build.log {
-            c = c.child(text(line.clone()).font(type_::LABEL).color(t.text_secondary));
+            c = c.child(text(line.clone()).font(k.ty.mono).color(k.c.text_muted));
         }
     }
     c
 }
 
 pub fn screen(s: &AppState) -> El {
-    let t = tok::theme(true);
+    let k = kit();
     let board = s.board.label();
     let status = if s.build.running {
         "Building..."
@@ -202,23 +202,26 @@ pub fn screen(s: &AppState) -> El {
     } else {
         "Not started."
     };
-    let button = el()
-        .key("build-start")
-        .role("button")
-        .label("Build")
-        .focusable(true)
+    let button = rune_kit::Button::new("Build")
+        .variant(rune_kit::ButtonVariant::Contrast)
         .disabled(s.build.running)
         .on_press(|s: &mut AppState| start(s))
-        .child(text("Build").font(type_::BODY).color(t.text));
+        .build(&k)
+        .key("build-start");
     let mut body = col()
         .gap(8.0)
-        .child(text(format!("Build {board} from source -- {status}")).color(t.text_secondary))
+        .child(text(format!("Build {board} from source -- {status}")).font(k.ty.small).color(k.c.text_muted))
         .child(button)
-        .child(checklist(s, &t));
+        .child(checklist(s, &k));
     if let Some(err) = &s.build.error {
-        body = body.child(text(format!("Error: {err}")).color(oklch(0.65, 0.2, 25.0)));
+        body = body.child(
+            Callout::danger()
+                .title("Build failed")
+                .description(err.clone())
+                .build(&k),
+        );
     }
-    body.child(log_pane(s, &t))
+    body.child(log_pane(s, &k))
 }
 
 #[cfg(test)]

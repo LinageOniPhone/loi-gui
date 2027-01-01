@@ -16,18 +16,22 @@
 //! same `dfu::panel` everyone else uses -- `dfu.rs`'s background poll runs
 //! unconditionally from startup, independent of whether a flash/boot is
 //! actually in progress, so this file never needs its own device polling.
+//!
+//! Styled with `rune_kit` (`Button`, `Callout`, `style::panel`) per
+//! `.claude/skills/rune-ui-style/SKILL.md`.
 
 use std::thread;
 
 use loi_cli::install::InstallRequest;
 use loi_cli::launch::LaunchRequest;
 use loi_cli::progress::{Event, Progress};
-use rune::tok::{self, type_};
-use rune::{El, col, el, row, text};
+use rune::{El, col, el, text};
+use rune_kit::{Button, ButtonVariant, Callout, Kit};
 
 use crate::app_handle;
 use crate::dfu;
 use crate::state::{AppState, TaskState};
+use crate::style::{self, kit};
 
 fn flash_state(s: &mut AppState) -> &mut TaskState {
     &mut s.flash
@@ -79,8 +83,7 @@ fn finish(which: fn(&mut AppState) -> &mut TaskState, result: anyhow::Result<()>
 /// total`. Not `Live`-animated (the skill's `Live<T>`/`Tx::live_only` path is
 /// for per-frame values; `Event::Write` already arrives at a coarse,
 /// chunk-by-chunk rate, so a plain re-rendered width is enough here).
-fn progress_bar(offset: u64, total: u64) -> El {
-    let t = tok::theme(true);
+fn progress_bar(k: &Kit, offset: u64, total: u64) -> El {
     const WIDTH: f32 = 220.0;
     let pct = if total == 0 {
         0.0
@@ -91,33 +94,31 @@ fn progress_bar(offset: u64, total: u64) -> El {
         .key("progress-track")
         .size(WIDTH, 8.0)
         .radius(4.0)
-        .fill(t.control_off)
+        .fill(k.c.surface_weak)
         .child(
             el()
                 .key("progress-fill")
                 .size(WIDTH * pct, 8.0)
                 .radius(4.0)
-                .fill(tok::accent(0, true))
+                .fill(k.c.bg_accent)
                 .motion(rune::Spring::new(0.3, 0.0)),
         )
 }
 
-fn log_pane(log: &[String]) -> El {
-    let t = tok::theme(true);
+fn log_pane(k: &Kit, log: &[String]) -> El {
     let mut pane = col().key("log-pane").gap(2.0);
     for (i, line) in log.iter().rev().take(12).rev().enumerate() {
         pane = pane.child(
             text(line.as_str())
-                .font(type_::LABEL)
-                .color(t.text_secondary)
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
                 .key(format!("log-line-{i}")),
         );
     }
     pane
 }
 
-fn task_status(t: &TaskState) -> El {
-    let theme = tok::theme(true);
+fn task_status(k: &Kit, t: &TaskState) -> El {
     let mut status = col().key("task-status").gap(6.0);
     if let Some((label, offset, total)) = &t.write {
         status = status
@@ -127,55 +128,51 @@ fn task_status(t: &TaskState) -> El {
                     offset >> 20,
                     total >> 20
                 ))
-                .font(type_::LABEL)
-                .color(theme.text)
+                .font(k.ty.small)
+                .color(k.c.text_base)
                 .key("write-label"),
             )
-            .child(progress_bar(*offset, *total));
+            .child(progress_bar(k, *offset, *total));
     }
     if let Some(err) = &t.error {
         status = status.child(
-            text(format!("Failed: {err}"))
-                .font(type_::BODY)
-                .color(theme.text)
+            Callout::danger()
+                .title("Failed")
+                .description(err.clone())
+                .build(k)
                 .key("task-error"),
         );
     } else if t.done {
         status = status.child(
-            text("Done.")
-                .font(type_::BODY)
-                .color(theme.text)
+            Callout::success()
+                .title("Done")
+                .build(k)
                 .key("task-done"),
         );
     }
-    status.child(log_pane(&t.log))
+    status.child(log_pane(k, &t.log))
 }
 
 pub fn flash_screen(s: &AppState) -> El {
-    let t = tok::theme(true);
+    let k = kit();
     let board = s.board;
     let workspace = s.workspace.clone();
     let disabled = s.flash.running || workspace.is_none();
 
-    let flash_button = el()
-        .key("install-start")
-        .role("button")
-        .label("Flash")
-        .focusable(true)
+    let flash_button = Button::new(if disabled { "Flashing..." } else { "Flash" })
+        .variant(ButtonVariant::Contrast)
+        .disabled(disabled)
         .on_press(move |s: &mut AppState| {
             if !s.flash.running && s.workspace.is_some() {
                 s.flash.confirm_open = true;
             }
         })
-        .child(
-            text(if disabled { "Flashing..." } else { "Flash" })
-                .font(type_::BODY)
-                .color(if disabled { t.text_secondary } else { t.text }),
-        );
+        .build(&k)
+        .key("install-start");
 
     let mut column = col()
         .gap(8.0)
-        .child(dfu::panel(s))
+        .child(dfu::panel(s, &k))
         .child(
             text(format!(
                 "{} -- {}",
@@ -186,31 +183,26 @@ pub fn flash_screen(s: &AppState) -> El {
                     "no loi-workspace checkout found -- run loi-gui from inside one"
                 }
             ))
-            .color(t.text_secondary),
+            .font(k.ty.small)
+            .color(k.c.text_muted),
         )
         .child(flash_button)
-        .child(task_status(&s.flash));
+        .child(task_status(&k, &s.flash));
 
     if s.flash.confirm_open {
-        column = column.child(confirm_modal(board));
+        column = column.child(confirm_modal(&k, board));
     }
     column
 }
 
-fn confirm_modal(board: crate::state::Board) -> El {
-    let t = tok::theme(true);
-    let cancel = el()
-        .key("flash-cancel")
-        .role("button")
-        .label("Cancel")
-        .focusable(true)
+fn confirm_modal(k: &Kit, board: crate::state::Board) -> El {
+    let cancel = Button::new("Cancel")
+        .variant(ButtonVariant::Ghost)
         .on_press(|s: &mut AppState| s.flash.confirm_open = false)
-        .child(text("Cancel").color(t.text));
-    let confirm = el()
-        .key("flash-confirm")
-        .role("button")
-        .label("Confirm")
-        .focusable(true)
+        .build(k)
+        .key("flash-cancel");
+    let confirm = Button::new("Confirm")
+        .variant(ButtonVariant::Contrast)
         .on_press(move |s: &mut AppState| {
             s.flash.confirm_open = false;
             s.flash.running = true;
@@ -237,34 +229,35 @@ fn confirm_modal(board: crate::state::Board) -> El {
                 finish(flash_state, result);
             });
         })
-        .child(text("Confirm").color(t.text));
-    col()
-        .key("flash-confirm-modal")
-        .gap(8.0)
-        .fill(t.control_off)
-        .radius(8.0)
-        .child(
-            text(format!(
-                "This boots the loi recovery over DFU and writes loi_vendor + \
-                 loi_system for {} in free space. APFS, iOS, and every other \
-                 partition are left untouched. Continue?",
-                board.label()
-            ))
-            .color(t.text),
-        )
-        .child(row().gap(8.0).child(cancel).child(confirm))
+        .build(k)
+        .key("flash-confirm");
+    style::panel(
+        k,
+        col()
+            .gap(8.0)
+            .child(
+                text(format!(
+                    "This boots the loi recovery over DFU and writes loi_vendor + \
+                     loi_system for {} in free space. APFS, iOS, and every other \
+                     partition are left untouched. Continue?",
+                    board.label()
+                ))
+                .font(k.ty.ui)
+                .color(k.c.text_base),
+            )
+            .child(rune::row().gap(8.0).child(cancel).child(confirm)),
+    )
+    .key("flash-confirm-modal")
 }
 
 pub fn boot_screen(s: &AppState) -> El {
-    let t = tok::theme(true);
+    let k = kit();
     let board = s.board;
     let disabled = s.boot.running || s.workspace.is_none();
 
-    let boot_button = el()
-        .key("boot-start")
-        .role("button")
-        .label("Boot")
-        .focusable(true)
+    let boot_button = Button::new(if disabled { "Booting..." } else { "Boot" })
+        .variant(ButtonVariant::Contrast)
+        .disabled(disabled)
         .on_press(move |s: &mut AppState| {
             if s.boot.running || s.workspace.is_none() {
                 return;
@@ -297,25 +290,23 @@ pub fn boot_screen(s: &AppState) -> El {
                 finish(boot_state, result);
             });
         })
-        .child(
-            text(if disabled { "Booting..." } else { "Boot" })
-                .font(type_::BODY)
-                .color(if disabled { t.text_secondary } else { t.text }),
-        );
+        .build(&k)
+        .key("boot-start");
 
     col()
         .gap(8.0)
-        .child(dfu::panel(s))
+        .child(dfu::panel(s, &k))
         .child(
             text(format!(
                 "{} -- boots with the USB serial console on, logging to \
                  out/<board>/last-boot.log",
                 board.label()
             ))
-            .color(t.text_secondary),
+            .font(k.ty.small)
+            .color(k.c.text_muted),
         )
         .child(boot_button)
-        .child(task_status(&s.boot))
+        .child(task_status(&k, &s.boot))
 }
 
 #[cfg(test)]
@@ -338,23 +329,25 @@ mod tests {
 
     #[test]
     fn task_status_renders_write_progress_error_and_done_states() {
+        let k = kit();
         let mut t = TaskState {
             write: Some(("loi_vendor".into(), 512 << 20, 1024 << 20)),
             ..Default::default()
         };
-        let _ = task_status(&t);
+        let _ = task_status(&k, &t);
         t.error = Some("boom".into());
-        let _ = task_status(&t);
+        let _ = task_status(&k, &t);
         let done = TaskState {
             done: true,
             ..Default::default()
         };
-        let _ = task_status(&done);
+        let _ = task_status(&k, &done);
     }
 
     #[test]
     fn progress_bar_clamps_when_total_is_zero_or_offset_exceeds_it() {
-        let _ = progress_bar(0, 0);
-        let _ = progress_bar(5, 4);
+        let k = kit();
+        let _ = progress_bar(&k, 0, 0);
+        let _ = progress_bar(&k, 5, 4);
     }
 }

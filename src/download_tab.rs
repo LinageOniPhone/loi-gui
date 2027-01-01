@@ -13,12 +13,16 @@
 //! (`<board>-system.img.zst`, ...), not per ROM/root -- a release's title
 //! has to say in prose which ROM/root combo it carries, since
 //! `loi_cli::release` doesn't encode that in the asset names yet.
+//!
+//! Styled with `rune_kit` (`ListRow` for releases, `Callout` for empty/error
+//! states, `Button`) per `.claude/skills/rune-ui-style/SKILL.md`.
 
-use rune::tok::{self, type_};
-use rune::{El, col, el, row, text};
+use rune::{El, col, el, text};
+use rune_kit::{Callout, Kit};
 
 use crate::app_handle;
 use crate::state::{AppState, TaskState};
+use crate::style::kit;
 
 const REPO: &str = "LinageOniPhone/loi-workspace";
 
@@ -84,28 +88,18 @@ fn start_download(s: &mut AppState, release: loi_cli::release::Release) {
     });
 }
 
-fn release_row(t: &tok::Theme, release: &loi_cli::release::Release) -> El {
+fn release_row(k: &Kit, release: &loi_cli::release::Release) -> El {
     let title = release.name.clone().unwrap_or_else(|| release.tag_name.clone());
     let press_release = release.clone();
-    el()
+    rune_kit::ListRow::new(title)
         .key(format!("release-{}", release.tag_name))
-        .role("button")
-        .label(title.clone())
-        .focusable(true)
+        .description(format!("{} asset(s)", release.assets.len()))
+        .chevron()
         .on_press(move |s: &mut AppState| start_download(s, press_release.clone()))
-        .child(
-            col()
-                .gap(2.0)
-                .child(text(title).font(type_::BODY).color(t.text))
-                .child(
-                    text(format!("{} asset(s)", release.assets.len()))
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                ),
-        )
+        .build(k)
 }
 
-fn progress_bar(t: &tok::Theme, write: &(String, u64, u64)) -> El {
+fn progress_bar(k: &Kit, write: &(String, u64, u64)) -> El {
     let (file, done, total) = write;
     let track_w = 200.0;
     let pct = if *total > 0 {
@@ -118,78 +112,72 @@ fn progress_bar(t: &tok::Theme, write: &(String, u64, u64)) -> El {
         .gap(2.0)
         .child(
             text(format!("{file}: {} / {} MiB", done >> 20, total >> 20))
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+                .font(k.ty.small)
+                .color(k.c.text_muted),
         )
         .child(
             el()
                 .size(track_w, 6.0)
                 .radius(3.0)
-                .fill(t.control_off)
+                .fill(k.c.surface_weak)
                 .child(
                     el()
                         .key("download-progress-fill")
                         .size(track_w * pct, 6.0)
                         .radius(3.0)
-                        .fill(tok::accent(0, true)),
+                        .fill(k.c.bg_accent),
                 ),
         )
 }
 
 pub fn screen(s: &AppState) -> El {
-    let t = tok::theme(true);
+    let k = kit();
     let mut body = col().gap(8.0).key("download-tab");
 
     body = body.child(
-        el()
-            .key("download-refresh")
-            .role("button")
-            .label("Check for releases")
-            .focusable(true)
+        rune_kit::Button::new("Check for releases")
+            .variant(rune_kit::ButtonVariant::Neutral)
             .on_press(fetch_releases)
-            .child(text("Check for releases").font(type_::BODY).color(t.text)),
+            .build(&k)
+            .key("download-refresh"),
     );
 
     body = match &s.releases {
-        None => body.child(
-            text("Not checked yet.")
-                .font(type_::BODY)
-                .color(t.text_secondary),
-        ),
+        None => body.child(text("Not checked yet.").font(k.ty.small).color(k.c.text_muted)),
         Some(Err(e)) => body.child(
-            text(format!("Could not reach GitHub: {e}"))
-                .font(type_::BODY)
-                .color(t.text_secondary),
+            Callout::danger()
+                .title("Could not reach GitHub")
+                .description(e.clone())
+                .build(&k),
         ),
         Some(Ok(releases)) if releases.is_empty() => body.child(
-            text("No releases published yet. Build from source instead for now.")
-                .font(type_::BODY)
-                .color(t.text_secondary),
+            Callout::info()
+                .title("No releases published yet")
+                .description("Build from source instead for now.")
+                .build(&k),
         ),
         Some(Ok(releases)) => {
             let mut list = col().gap(4.0).key("release-list");
             for release in releases {
-                list = list.child(release_row(&t, release));
+                list = list.child(release_row(&k, release));
             }
             body.child(list)
         }
     };
 
     if let Some(write) = &s.download.write {
-        body = body.child(progress_bar(&t, write));
+        body = body.child(progress_bar(&k, write));
     }
     if s.download.done {
-        body = body.child(
-            text("Downloaded. Continue to Flash.")
-                .font(type_::BODY)
-                .color(t.text),
-        );
+        body = body.child(text("Downloaded. Continue to Flash.").font(k.ty.small).color(k.c.text_base));
     }
     if let Some(err) = &s.download.error {
         body = body.child(
-            row()
-                .key("download-error")
-                .child(text(format!("Download failed: {err}")).color(t.text_secondary)),
+            Callout::danger()
+                .title("Download failed")
+                .description(err.clone())
+                .build(&k)
+                .key("download-error"),
         );
     }
     body

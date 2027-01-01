@@ -12,6 +12,7 @@ mod dfu;
 mod download_tab;
 mod install_tab;
 mod state;
+mod style;
 
 use rune::{App, AppSpec};
 
@@ -19,7 +20,14 @@ use state::AppState;
 
 fn main() {
     let app = App::new(AppSpec::<AppState> {
-        scenes: &[("advanced", |s| s.mode = state::Mode::Advanced)],
+        // Named scenes so `--scene NAME --snap out.png` can jump straight to
+        // a representative screen for documentation screenshots, without
+        // scripting clicks through the wizard every time; see README.md.
+        scenes: &[
+            ("advanced", |s| s.mode = state::Mode::Advanced),
+            ("wizard-source", |s| s.wizard_step = state::WizardStep::Source),
+            ("wizard-flash", |s| s.wizard_step = state::WizardStep::Flash),
+        ],
         ..AppSpec::new("LinageOniPhone", (480.0, 320.0), AppState::default, app::view)
     });
     // Let background threads (Flash/Boot/Build/Download) post `AppState`

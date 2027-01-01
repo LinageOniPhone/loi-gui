@@ -8,24 +8,63 @@ GPU-rendered UI framework.
 
 ## Status
 
-Early scaffolding. The app currently renders just a title and a
-placeholder Beginner/Advanced mode toggle with no real functionality.
-Once [loi-cli](https://github.com/LinageOniPhone/loi-cli) exposes its
-build/install/launch logic as a library (in progress), this crate will
-depend on it directly and grow:
+Functional, depending directly on [loi-cli](https://github.com/LinageOniPhone/loi-cli)
+(a sibling submodule, not a subprocess) for every real operation:
 
-- ROM (LineageOS / Evolution X) and root (none / KernelSU / Magisk) selection
-- Build-from-source or download-a-prebuilt-release
-- A live, animated view of DFU/device state during flashing and boot
-- A guided beginner wizard and a full advanced flag panel over the same backend
+- Board (`d221`/`d22`), ROM (LineageOS / Evolution X) and root
+  (none / KernelSU / Magisk) selection
+- Build-from-source (`loi_cli::build::run`), with a live per-step checklist
+  and log
+- Download-a-prebuilt-release (`loi_cli::release`), against GitHub Releases
+  on `loi-workspace` -- empty today until someone runs
+  `scripts/publish-release.sh`
+- A live, animated DFU/device-state panel, polling independently of any
+  button press
+- Flash (`loi_cli::install::run`) and Boot (`loi_cli::launch::run`), each
+  with their own confirm modal / progress bar
+- A guided Beginner wizard and a single-screen Advanced dashboard, both over
+  the same `AppState`
 
-See `loi-workspace`'s plan notes for the full phase breakdown.
+No iPhone hardware or real build/flash run has exercised this GUI yet
+(everything above is verified through the test suite and headless
+rendering, per the section below) -- see `loi-workspace`'s `AGENTS.md` for
+the project's on-device testing rules once you do have a phone attached.
+
+## Screenshots
+
+All four captured headlessly (see below) -- no display server involved.
+
+| Beginner: pick your phone | Beginner: build or download |
+| --- | --- |
+| ![Beginner wizard, board step](docs/screenshots/beginner-board.png) | ![Beginner wizard, source step with build checklist](docs/screenshots/beginner-source.png) |
+
+| Beginner: flash | Advanced dashboard |
+| --- | --- |
+| ![Beginner wizard, flash step](docs/screenshots/beginner-flash.png) | ![Advanced single-screen dashboard](docs/screenshots/advanced-dashboard.png) |
+
+The "Workspace not found" phone-state label in these particular captures is
+expected, not a bug: each is a single headless frame taken before the
+background DFU-state poller (`dfu::poll_forever`, started from `main.rs`)
+has had a chance to run its first tick; in the real app it resolves within
+about a second of startup, or stays that way if no `loi-workspace.toml` is
+found above the current directory.
+
+Reproduce them yourself (or regenerate after a UI change) with:
+
+```sh
+cargo build
+./target/debug/loi-gui --snap out.png --settle                        # Beginner, step 1 (default)
+./target/debug/loi-gui --scene wizard-source --snap out.png --settle  # Beginner, Source step
+./target/debug/loi-gui --scene wizard-flash --snap out.png --settle   # Beginner, Flash step
+./target/debug/loi-gui --scene advanced --snap out.png --settle       # Advanced dashboard
+./target/debug/loi-gui --list-scenes                                  # see all named scenes
+```
 
 ## Building
 
-This crate expects to sit alongside `loi-cli` as a sibling submodule under
-the same `loi-workspace` checkout once that dependency lands (it has no
-dependency on `loi-cli` yet — see Status above).
+This crate sits alongside `loi-cli` as a sibling submodule under the same
+`loi-workspace` checkout and depends on it directly
+(`loi-cli = { path = "../loi-cli/crates/loi-cli" }`).
 
 ```sh
 cargo build
@@ -47,6 +86,15 @@ cargo build
 ./target/debug/loi-gui --tree tree.json --settle # dump the accessibility/layout tree
 ./target/debug/loi-gui --script steps.json        # replay a scripted interaction
 ```
+
+## Styling
+
+Built on `rune-kit` (`Kit`, `Button`, `Card`, `Badge`, `Callout`, `ListRow`,
+`SegmentedControl`, `Switch`), not bare `rune_core::tok` -- see
+`.claude/skills/rune-ui-style/SKILL.md` at the `loi-workspace` root, grounded
+in how [anomalyco/opencode](https://github.com/anomalyco/opencode)'s own
+Rune UI styles itself. `src/style.rs` holds the one shared `kit()`/`panel()`
+helper every screen reaches for.
 
 ## Rune version pin
 
