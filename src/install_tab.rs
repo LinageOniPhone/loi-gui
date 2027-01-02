@@ -1,37 +1,30 @@
-//! Install/Flash and Boot screens.
+//! Flash and Boot.
 //!
-//! `flash_screen` wraps `loi_cli::install::run`; `boot_screen` wraps
-//! `loi_cli::launch::run`. Both spawn their call on a plain OS thread (it
-//! blocks on `orchard`/USB I/O for minutes) with a `Progress` sink that
-//! posts `AppState` mutations back onto the UI thread via `app_handle::get()`
-//! -> `AppHandle::update`. `install::run`'s own partition-plan confirmation
-//! reads from stdin (`yes: false`) or skips it outright (`yes: true`); a GUI
-//! has no stdin, so `flash_screen` shows its own plain-language confirm
-//! modal first and then calls `install::run` with `yes: true` -- the plan's
-//! actual partition layout still reaches the user because `install()` logs
-//! it (`Event::Log`) unconditionally before checking `yes`, so it shows up in
-//! the log pane below once the recovery boots and computes it for real.
+//! [`start_flash`] wraps `loi_cli::install::run` and [`start_boot`] wraps
+//! `loi_cli::launch::run`. Each blocks on USB for minutes, so each runs on
+//! its own thread with a `Progress` sink posting back through `app_handle`.
+//! `install::run` normally asks for confirmation on stdin; a window has
+//! none, so [`confirm_dialog`] asks first and the call passes `yes: true`.
+//! The real partition plan is still logged before anything is written.
 //!
-//! Live DFU state during either screen's device-wait phase comes from the
-//! same `dfu::panel` everyone else uses -- `dfu.rs`'s background poll runs
-//! unconditionally from startup, independent of whether a flash/boot is
-//! actually in progress, so this file never needs its own device polling.
-//!
-//! Styled with `rune_kit` (`Button`, `Callout`, `style::panel`) per
-//! `.claude/skills/rune-ui-style/SKILL.md`.
+//! Both tasks wait for DFU on their own, so either order works: get into DFU
+//! and press the button, or press it and then follow the coach.
 
 use std::thread;
 
 use loi_cli::install::InstallRequest;
 use loi_cli::launch::LaunchRequest;
+use loi_cli::lineage::Rom;
 use loi_cli::progress::{Event, Progress};
-use rune::{El, col, el, text};
-use rune_kit::{Button, ButtonVariant, Callout, Kit};
+use rune::{El, Icon, Spring, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, Dialog, Kit};
+use rune_theme_opencode::icons;
 
 use crate::app_handle;
-use crate::dfu;
-use crate::state::{AppState, TaskState};
-use crate::style::{self, kit};
+use crate::coach::Phase;
+use crate::coach_view;
+use crate::state::{AppState, Stock, TaskState, WizardStep, rom_label};
+use crate::style::{self, Tone};
 
 fn flash_state(s: &mut AppState) -> &mut TaskState {
     &mut s.flash
@@ -58,8 +51,8 @@ fn apply_event(which: fn(&mut AppState) -> &mut TaskState, ev: Event) {
                 offset,
                 total,
             } => t.write = Some((label, offset, total)),
-            // `dfu::panel` already shows live device state independent of
-            // this run; `Event::Step` has no UI here (that's the Build tab's).
+            // `dfu::poll_forever` already watches the device, whether or
+            // not a task runs; `Event::Step` belongs to the Build screen.
             Event::Device(_) | Event::Step { .. } => {}
         }
     });
@@ -69,285 +62,535 @@ fn finish(which: fn(&mut AppState) -> &mut TaskState, result: anyhow::Result<()>
     let Some(handle) = app_handle::get() else {
         return;
     };
-    handle.update(move |s, _tx| {
+    handle.update(move |s, tx| {
+        tx.animated();
         let t = which(s);
         t.running = false;
         match result {
             Ok(()) => t.done = true,
-            Err(e) => t.error = Some(format!("{e:#}")),
+            Err(e) => {
+                let e = format!("{e:#}");
+                t.log.push(format!("error: {e}"));
+                t.error = Some(e);
+            }
         }
     });
 }
 
-/// A thin horizontal bar: a fixed-size track plus a fill sized by `offset /
-/// total`. Not `Live`-animated (the skill's `Live<T>`/`Tx::live_only` path is
-/// for per-frame values; `Event::Write` already arrives at a coarse,
-/// chunk-by-chunk rate, so a plain re-rendered width is enough here).
-fn progress_bar(k: &Kit, offset: u64, total: u64) -> El {
-    const WIDTH: f32 = 220.0;
-    let pct = if total == 0 {
-        0.0
-    } else {
-        (offset as f32 / total as f32).clamp(0.0, 1.0)
+fn begin(t: &mut TaskState) {
+    *t = TaskState {
+        running: true,
+        ..TaskState::default()
     };
-    el()
-        .key("progress-track")
-        .size(WIDTH, 8.0)
-        .radius(4.0)
-        .fill(k.c.surface_weak)
-        .child(
-            el()
-                .key("progress-fill")
-                .size(WIDTH * pct, 8.0)
-                .radius(4.0)
-                .fill(k.c.bg_accent)
-                .motion(rune::Spring::new(0.3, 0.0)),
-        )
 }
 
-fn log_pane(k: &Kit, log: &[String]) -> El {
-    let mut pane = col().key("log-pane").gap(2.0);
-    for (i, line) in log.iter().rev().take(12).rev().enumerate() {
-        pane = pane.child(
-            text(line.as_str())
-                .font(k.ty.mono)
-                .color(k.c.text_muted)
-                .key(format!("log-line-{i}")),
-        );
+fn start_flash(s: &mut AppState) {
+    if s.busy() || s.workspace.is_none() {
+        return;
     }
-    pane
-}
-
-fn task_status(k: &Kit, t: &TaskState) -> El {
-    let mut status = col().key("task-status").gap(6.0);
-    if let Some((label, offset, total)) = &t.write {
-        status = status
-            .child(
-                text(format!(
-                    "{label}: {} / {} MiB",
-                    offset >> 20,
-                    total >> 20
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_base)
-                .key("write-label"),
-            )
-            .child(progress_bar(k, *offset, *total));
+    // The button is off in these states; this is the last gate before a write.
+    if matches!(s.stock(), Stock::Missing(_) | Stock::Other(_)) {
+        return;
     }
-    if let Some(err) = &t.error {
-        status = status.child(
-            Callout::danger()
-                .title("Failed")
-                .description(err.clone())
-                .build(k)
-                .key("task-error"),
-        );
-    } else if t.done {
-        status = status.child(
-            Callout::success()
-                .title("Done")
-                .build(k)
-                .key("task-done"),
-        );
-    }
-    status.child(log_pane(k, &t.log))
-}
-
-pub fn flash_screen(s: &AppState) -> El {
-    let k = kit();
-    let board = s.board;
+    s.flashed = Some((s.rom, s.stock() == Stock::Ready));
+    begin(&mut s.flash);
     let workspace = s.workspace.clone();
-    let disabled = s.flash.running || workspace.is_none();
+    let board = s.board.id().to_string();
+    thread::spawn(move || {
+        let progress = Progress::new(move |ev| apply_event(flash_state, ev));
+        let result = loi_cli::install::run(InstallRequest {
+            workspace,
+            board,
+            layout: Default::default(),
+            dry_run_disk: None,
+            no_boot: false,
+            update_vendor: false,
+            update_system: false,
+            busy_cpu: false,
+            yes: true,
+            progress,
+        });
+        finish(flash_state, result);
+    });
+}
 
-    let flash_button = Button::new(if disabled { "Flashing..." } else { "Flash" })
-        .variant(ButtonVariant::Contrast)
-        .disabled(disabled)
-        .on_press(move |s: &mut AppState| {
-            if !s.flash.running && s.workspace.is_some() {
-                s.flash.confirm_open = true;
-            }
-        })
-        .build(&k)
-        .key("install-start");
-
-    let mut column = col()
-        .gap(8.0)
-        .child(dfu::panel(s, &k))
-        .child(
-            text(format!(
-                "{} -- {}",
-                board.label(),
-                if s.workspace.is_some() {
-                    "ready to flash the images in out/<board>/images and boot/"
-                } else {
-                    "no loi-workspace checkout found -- run loi-gui from inside one"
-                }
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-        )
-        .child(flash_button)
-        .child(task_status(&k, &s.flash));
-
-    if s.flash.confirm_open {
-        column = column.child(confirm_modal(&k, board));
+fn start_boot(s: &mut AppState) {
+    if s.busy() || s.workspace.is_none() {
+        return;
     }
-    column
+    begin(&mut s.boot);
+    let workspace = s.workspace.clone();
+    let board = s.board.id().to_string();
+    thread::spawn(move || {
+        let progress = Progress::new(move |ev| apply_event(boot_state, ev));
+        // AGENTS.md: always boot with the USB serial console when
+        // testing/debugging, so full kernel + early-init logs land in
+        // out/<board>/last-boot.log as well as this log pane.
+        let result = loi_cli::launch::run(LaunchRequest {
+            workspace,
+            board: Some(board),
+            entry: None,
+            proxy: false,
+            console: true,
+            usb_console: true,
+            busy_cpu: false,
+            stock_m1n1: false,
+            no_cpuidle: false,
+            dry_run: false,
+            progress,
+        });
+        finish(boot_state, result);
+    });
 }
 
-fn confirm_modal(k: &Kit, board: crate::state::Board) -> El {
-    let cancel = Button::new("Cancel")
-        .variant(ButtonVariant::Ghost)
-        .on_press(|s: &mut AppState| s.flash.confirm_open = false)
-        .build(k)
-        .key("flash-cancel");
-    let confirm = Button::new("Confirm")
-        .variant(ButtonVariant::Contrast)
-        .on_press(move |s: &mut AppState| {
-            s.flash.confirm_open = false;
-            s.flash.running = true;
-            s.flash.done = false;
-            s.flash.error = None;
-            s.flash.log.clear();
-            s.flash.write = None;
-            let workspace = s.workspace.clone();
-            let board_id = board.id().to_string();
-            thread::spawn(move || {
-                let progress = Progress::new(move |ev| apply_event(flash_state, ev));
-                let result = loi_cli::install::run(InstallRequest {
-                    workspace,
-                    board: board_id,
-                    layout: Default::default(),
-                    dry_run_disk: None,
-                    no_boot: false,
-                    update_vendor: false,
-                    update_system: false,
-                    busy_cpu: false,
-                    yes: true,
-                    progress,
-                });
-                finish(flash_state, result);
-            });
-        })
-        .build(k)
-        .key("flash-confirm");
-    style::overlay(
-        k,
-        col()
-            .gap(8.0)
-            .child(
-                text(format!(
-                    "This boots the loi recovery over DFU and writes loi_vendor + \
-                     loi_system for {} in free space. APFS, iOS, and every other \
-                     partition are left untouched. Continue?",
-                    board.label()
-                ))
-                .font(k.ty.ui)
-                .color(k.c.text_base),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    Flash,
+    Boot,
+}
+
+impl Task {
+    fn state(self, s: &AppState) -> &TaskState {
+        match self {
+            Task::Flash => &s.flash,
+            Task::Boot => &s.boot,
+        }
+    }
+}
+
+/// Flashing the selected system isn't possible with what's on disk.
+fn needs_images(s: &AppState, task: Task) -> bool {
+    task == Task::Flash && matches!(s.stock(), Stock::Missing(_) | Stock::Other(_))
+}
+
+/// The last flash was of the other system, so its outcome says nothing about
+/// the one selected now.
+fn outdated(s: &AppState, task: Task) -> bool {
+    task == Task::Flash && !s.flash.running && s.flashed.is_some_and(|(rom, _)| rom != s.rom)
+}
+
+/// The task's own button. Flash asks first; Boot changes nothing on disk.
+pub fn button(s: &AppState, k: &Kit, task: Task) -> El {
+    let t = task.state(s);
+    let enabled = s.workspace.is_some() && !s.busy() && !needs_images(s, task);
+    let again = (t.done || t.error.is_some()) && !outdated(s, task);
+    match task {
+        Task::Flash => style::primary(
+            k,
+            "install-start",
+            match (t.running, again) {
+                (true, _) => "Flashing",
+                (_, true) => "Flash again",
+                _ => "Flash",
+            },
+            None,
+            enabled,
+            |s, _| s.flash.confirm_open = true,
+        ),
+        Task::Boot => style::primary(
+            k,
+            "boot-start",
+            match (t.running, again) {
+                (true, _) => "Booting",
+                (_, true) => "Boot again",
+                _ => "Boot Android",
+            },
+            None,
+            enabled,
+            |s, _| start_boot(s),
+        ),
+    }
+}
+
+/// Where a task stands, in one line and one sentence.
+pub fn summary(s: &AppState, task: Task) -> (Tone, &'static Icon, String, String) {
+    let t = task.state(s);
+    let in_dfu = s.coach.phase == Phase::Ready;
+    let rom = rom_label(s.rom);
+    let current = !outdated(s, task);
+    if let Some(err) = t.error.as_ref().filter(|_| current) {
+        let title = match task {
+            Task::Flash => "Flashing stopped",
+            Task::Boot => "Boot stopped",
+        };
+        return (Tone::Bad, &icons::WARNING, title.into(), err.clone());
+    }
+    if t.done && current {
+        return match task {
+            Task::Flash => (
+                Tone::Good,
+                &icons::CIRCLE_CHECK,
+                match s.flashed {
+                    Some((rom, true)) => format!("{} is on your iPhone", rom_label(rom)),
+                    _ => "Android is on your iPhone".into(),
+                },
+                "iOS is still there too. Next, boot into Android.".into(),
+            ),
+            Task::Boot => (
+                Tone::Good,
+                &icons::CIRCLE_CHECK,
+                "Handed over to Android".into(),
+                "The first start can take a few minutes. Look at the phone.".into(),
+            ),
+        };
+    }
+    if let Some((label, offset, total)) = t.write.as_ref().filter(|_| t.running) {
+        return (
+            Tone::Accent,
+            &icons::DOWNLOAD,
+            format!("Writing {label}"),
+            format!("{} of {} MB. Keep the cable in.", offset >> 20, total >> 20),
+        );
+    }
+    if t.running {
+        return if matches!(s.coach.phase, Phase::Working | Phase::Ready) {
+            (
+                Tone::Accent,
+                &icons::LINK,
+                "Talking to the phone".into(),
+                "Keep the cable in.".into(),
             )
-            .child(rune::row().gap(8.0).child(cancel).child(confirm)),
-    )
-    .key("flash-confirm-modal")
+        } else {
+            (
+                Tone::Accent,
+                &icons::LINK,
+                "Armed and waiting for DFU".into(),
+                "This starts by itself the moment the phone gets there.".into(),
+            )
+        };
+    }
+    if s.workspace.is_none() {
+        return (
+            Tone::Warn,
+            &icons::FOLDER,
+            "No loi-workspace found".into(),
+            "Start loi-gui from inside the checkout.".into(),
+        );
+    }
+    match task {
+        Task::Flash => match s.stock() {
+            Stock::Other(have) => (
+                Tone::Warn,
+                &icons::CUBE,
+                format!("No {rom} images yet"),
+                format!(
+                    "The ones in out/{} are {}. Build or download {rom}, or pick {} to flash those.",
+                    s.board.id(),
+                    rom_label(have),
+                    rom_label(have),
+                ),
+            ),
+            Stock::Unmarked => (
+                if in_dfu { Tone::Good } else { Tone::Accent },
+                &icons::DOWNLOAD,
+                format!("Flash the images in out/{}", s.board.id()),
+                format!("They weren't made in this app, so check they really are {rom}."),
+            ),
+            Stock::Missing(i) => (
+                Tone::Warn,
+                &icons::CUBE,
+                "No system images yet".into(),
+                format!(
+                    "{} of {} files are ready for {}. Build or download the rest first.",
+                    i.present(),
+                    i.total(),
+                    s.board.id()
+                ),
+            ),
+            _ => (
+                if in_dfu { Tone::Good } else { Tone::Accent },
+                &icons::DOWNLOAD,
+                if in_dfu {
+                    format!("Ready to flash {rom}")
+                } else {
+                    format!("Flash {rom}")
+                },
+                "Goes into free space. iOS and everything on it stays.".into(),
+            ),
+        },
+        Task::Boot => (
+            if in_dfu { Tone::Good } else { Tone::Accent },
+            &icons::CONSOLE,
+            if in_dfu {
+                "Ready to boot".into()
+            } else {
+                "Boot Android".into()
+            },
+            format!(
+                "Logs the whole start-up to out/{}/last-boot.log.",
+                s.board.id()
+            ),
+        ),
+    }
 }
 
-pub fn boot_screen(s: &AppState) -> El {
-    let k = kit();
-    let board = s.board;
-    let disabled = s.boot.running || s.workspace.is_none();
-
-    let boot_button = Button::new(if disabled { "Booting..." } else { "Boot" })
-        .variant(ButtonVariant::Contrast)
-        .disabled(disabled)
-        .on_press(move |s: &mut AppState| {
-            if s.boot.running || s.workspace.is_none() {
-                return;
-            }
-            s.boot.running = true;
-            s.boot.done = false;
-            s.boot.error = None;
-            s.boot.log.clear();
-            s.boot.write = None;
-            let workspace = s.workspace.clone();
-            let board_id = board.id().to_string();
-            thread::spawn(move || {
-                let progress = Progress::new(move |ev| apply_event(boot_state, ev));
-                // AGENTS.md: always boot with the USB serial console when
-                // testing/debugging, so full kernel + early-init logs land in
-                // out/<board>/last-boot.log as well as this log pane.
-                let result = loi_cli::launch::run(LaunchRequest {
-                    workspace,
-                    board: Some(board_id),
-                    entry: None,
-                    proxy: false,
-                    console: true,
-                    usb_console: true,
-                    busy_cpu: false,
-                    stock_m1n1: false,
-                    no_cpuidle: false,
-                    dry_run: false,
-                    progress,
-                });
-                finish(boot_state, result);
-            });
-        })
-        .build(&k)
-        .key("boot-start");
-
-    col()
-        .gap(8.0)
-        .child(dfu::panel(s, &k))
+/// The task in one card: what it is, how far along, and its button.
+pub fn action_card(s: &AppState, k: &Kit, task: Task) -> El {
+    let t = task.state(s);
+    let (tone, glyph, title, detail) = summary(s, task);
+    let c = tone.color();
+    let tile = el()
+        .key("tile")
+        .size(44.0, 44.0)
+        .radius(12.0)
+        .center()
+        .fill(c.alpha(0.14))
+        .border(1.0, c.alpha(0.3))
+        .motion(Spring::SMOOTH)
+        .child(icon(glyph, 20.0).color(c));
+    let mut words = col()
+        .key("words")
+        .grow(1.0)
+        .shrink()
+        .gap(3.0)
+        .child(text(title).font(style::HEADING).color(k.c.text_base))
         .child(
-            text(format!(
-                "{} -- boots with the USB serial console on, logging to \
-                 out/<board>/last-boot.log",
-                board.label()
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
+            style::prose(detail, style::BODY, k.c.text_muted)
+                .max_lines(2)
+                .key(if tone == Tone::Bad {
+                    "task-error"
+                } else {
+                    "task-detail"
+                }),
+        );
+    if let Some((_, offset, total)) = t.write.as_ref().filter(|_| t.running) {
+        words = words.child(
+            el().w_full()
+                .pt(5.0)
+                .child(style::progress(k, *offset as f32 / (*total).max(1) as f32)),
+        );
+    }
+    let action = if !t.running && needs_images(s, task) {
+        style::primary(k, "go-to-images", "Get the images", None, true, |s, _| {
+            s.wizard_step = WizardStep::Source;
+            s.advanced_step = WizardStep::Source;
+        })
+    } else {
+        button(s, k, task)
+    };
+    let mut body = col().key("action-card").w_full();
+    if task == Task::Flash && !t.running {
+        body = body.child(system_picker(s, k));
+    }
+    style::card(
+        k,
+        body.child(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(15.0)
+                .gap(16.0)
+                .items_center()
+                .child(tile)
+                .child(words)
+                .child(action),
+        ),
+    )
+}
+
+/// Which system the button below will flash, changeable right there.
+fn system_picker(s: &AppState, k: &Kit) -> El {
+    row()
+        .key("flash-system")
+        .w_full()
+        .pl(18.0)
+        .pr(12.0)
+        .py(9.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(
+            text("System to flash")
+                .font(style::LABEL)
+                .color(k.c.text_muted)
+                .grow(1.0),
         )
-        .child(boot_button)
-        .child(task_status(&k, &s.boot))
+        .child(style::segmented(
+            k,
+            "flash-rom",
+            &["LineageOS", "Evolution X"],
+            (s.rom == Rom::Evolutionx) as usize,
+            260.0,
+            |s, i| s.rom = [Rom::Lineage, Rom::Evolutionx][i],
+        ))
+}
+
+/// The guided Flash or Boot step: the coach, then the button. While the
+/// phone is being worked on the log takes the place of the button presses;
+/// after a failure they come straight back, because DFU again is what's next.
+pub fn guided(s: &AppState, k: &Kit, task: Task, phone_h: f32) -> El {
+    let t = task.state(s);
+    let show_log = t.running && s.coach.phase == Phase::Working;
+    let log = show_log.then(|| {
+        col()
+            .key("stage-log")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(style::console(
+                k,
+                "task-log",
+                &t.log,
+                "Waiting for the first line",
+            ))
+    });
+    col()
+        .key("guided-task")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(14.0)
+        .child(coach_view::stage(s, k, phone_h, log))
+        .child(action_card(s, k, task))
+}
+
+/// Asks before the only step that writes to the phone.
+pub fn confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let fact = |glyph: &'static Icon, tone: Tone, line: &str| {
+        row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(el().pt(1.0).child(icon(glyph, 16.0).color(tone.color())))
+            .child(
+                style::prose(line, style::BODY, k.c.text_base)
+                    .grow(1.0)
+                    .shrink(),
+            )
+    };
+    let unmarked = s.stock() == Stock::Unmarked;
+    let mut body = col().key("flash-confirm-modal").w_full().gap(12.0);
+    if unmarked {
+        body = body.child(fact(
+            &icons::CUBE,
+            Tone::Warn,
+            &format!(
+                "These images weren't made in this app, so it can't tell whether they are {}.",
+                rom_label(s.rom)
+            ),
+        ));
+    }
+    let body = body
+        .child(fact(
+            &icons::DOWNLOAD,
+            Tone::Accent,
+            "Starts a small recovery system over DFU, then adds new partitions for Android (system, vendor and its data) in free space.",
+        ))
+        .child(fact(
+            &icons::SHIELD,
+            Tone::Good,
+            "Leaves iOS, its data and every other partition alone.",
+        ))
+        .child(fact(
+            &icons::WARNING,
+            Tone::Warn,
+            "Don't unplug the phone until it says it's done. Back up anything you can't lose first.",
+        ));
+    let footer = row()
+        .key("flash-confirm-footer")
+        .w_full()
+        .justify_end()
+        .center_y()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut AppState| s.flash.confirm_open = false)
+                .build(k)
+                .key("flash-cancel"),
+        )
+        .child(style::primary(
+            k,
+            "flash-confirm",
+            "Flash it",
+            None,
+            true,
+            |s, _| {
+                s.flash.confirm_open = false;
+                start_flash(s);
+            },
+        ));
+    Dialog::new(
+        "flash-confirm-dialog",
+        if unmarked {
+            format!("Flash the images in out/{}?", s.board.id())
+        } else {
+            format!("Flash {} to your iPhone X?", rom_label(s.rom))
+        },
+    )
+    .open(s.flash.confirm_open)
+    .width(460.0)
+    .fit()
+    .body_padded(true)
+    .child(body)
+    .footer(footer)
+    .on_close(|s: &mut AppState| s.flash.confirm_open = false)
+    .build(k, layer);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Images;
 
-    #[test]
-    fn both_screens_render_for_the_default_state() {
-        let s = AppState::default();
-        let _ = flash_screen(&s);
-        let _ = boot_screen(&s);
-    }
-
-    #[test]
-    fn flash_screen_renders_the_confirm_modal_when_open() {
-        let mut s = AppState::default();
-        s.flash.confirm_open = true;
-        let _ = flash_screen(&s);
-    }
-
-    #[test]
-    fn task_status_renders_write_progress_error_and_done_states() {
-        let k = kit();
-        let mut t = TaskState {
-            write: Some(("loi_vendor".into(), 512 << 20, 1024 << 20)),
-            ..Default::default()
+    fn ready() -> AppState {
+        let images = Images {
+            have: [true; 6],
+            rom: Some(Rom::Lineage),
         };
-        let _ = task_status(&k, &t);
-        t.error = Some("boom".into());
-        let _ = task_status(&k, &t);
-        let done = TaskState {
-            done: true,
-            ..Default::default()
-        };
-        let _ = task_status(&k, &done);
+        AppState {
+            workspace: Some("/nowhere".into()),
+            images: Some([images; 2]),
+            ..AppState::default()
+        }
     }
 
     #[test]
-    fn progress_bar_clamps_when_total_is_zero_or_offset_exceeds_it() {
-        let k = kit();
-        let _ = progress_bar(&k, 0, 0);
-        let _ = progress_bar(&k, 5, 4);
+    fn the_flash_card_says_what_is_missing_before_it_offers_to_flash() {
+        let mut s = ready();
+        assert_eq!(summary(&s, Task::Flash).2, "Flash LineageOS");
+        s.images.as_mut().unwrap()[0].have = [false, false, true, true, true, true];
+        let (tone, _, title, detail) = summary(&s, Task::Flash);
+        assert_eq!((tone, title.as_str()), (Tone::Warn, "No system images yet"));
+        assert!(detail.starts_with("4 of 6 files"));
+    }
+
+    #[test]
+    fn picking_the_system_that_isnt_on_disk_never_offers_to_flash_the_other() {
+        let mut s = ready();
+        s.flashed = Some((Rom::Lineage, true));
+        s.flash.done = true;
+        assert_eq!(summary(&s, Task::Flash).2, "LineageOS is on your iPhone");
+        s.rom = Rom::Evolutionx;
+        let (tone, _, title, detail) = summary(&s, Task::Flash);
+        assert_eq!(
+            (tone, title.as_str()),
+            (Tone::Warn, "No Evolution X images yet")
+        );
+        assert!(detail.contains("are LineageOS"));
+        start_flash(&mut s);
+        assert!(!s.flash.running);
+        // Made by a terminal build: flashable, but not called Evolution X.
+        s.images.as_mut().unwrap()[0].rom = None;
+        assert_eq!(summary(&s, Task::Flash).2, "Flash the images in out/d221");
+    }
+
+    #[test]
+    fn a_task_started_before_dfu_reads_as_armed_not_stuck() {
+        let mut s = ready();
+        s.boot.running = true;
+        s.coach.phase = Phase::Enter(3);
+        assert_eq!(summary(&s, Task::Boot).2, "Armed and waiting for DFU");
+        s.coach.phase = Phase::Working;
+        assert_eq!(summary(&s, Task::Boot).2, "Talking to the phone");
+    }
+
+    #[test]
+    fn an_error_outranks_leftover_progress() {
+        let mut s = ready();
+        s.flash.write = Some(("loi_vendor".into(), 1, 2));
+        s.flash.error = Some("boom".into());
+        let (tone, _, _, detail) = summary(&s, Task::Flash);
+        assert_eq!((tone, detail.as_str()), (Tone::Bad, "boom"));
     }
 }

@@ -8,17 +8,16 @@
 //! `loi build` runs need ~300 GB of LineageOS sources and a phone to flash
 //! against, so this is verified with a unit test on `apply_event` plus
 //! headless snapshots of hand-built `BuildState`s, not a live build.
-//!
-//! Styled with `rune_kit` (`ListRow` + `Badge` per step, `Callout` for
-//! errors) per `.claude/skills/rune-ui-style/SKILL.md`.
 
+use anyhow::Context;
 use loi_cli::build::{BuildRequest, Step};
 use loi_cli::progress::{Event, Progress, StepState as Stage};
-use rune::{El, col, text};
-use rune_kit::{Badge, BadgeVariant, Callout, Kit, ListRow};
+use rune::{El, ScrollSpec, Spring, col, el, icon, row, text};
+use rune_kit::{Kit, Spinner};
+use rune_theme_opencode::icons;
 
-use crate::state::AppState;
-use crate::style::kit;
+use crate::state::{AppState, Images};
+use crate::style::{self, Tone};
 
 /// The 7 canonical steps, in the order `loi build` reports them.
 pub const STEPS: [Step; 7] = [
@@ -57,10 +56,9 @@ fn step_title(step: Step) -> &'static str {
     }
 }
 
-/// How many recent log lines the screen keeps on screen; older ones are
-/// dropped rather than scrolled (no verified scroll-container API to build
-/// against yet -- see the workspace plan's Phase 4 notes for a follow-up).
-const LOG_TAIL: usize = 200;
+/// How many recent log lines are kept. A full Android build prints far more
+/// than anyone scrolls back through.
+const LOG_TAIL: usize = 2000;
 
 #[derive(Debug, Clone, Default)]
 pub struct BuildState {
@@ -73,7 +71,7 @@ pub struct BuildState {
 }
 
 impl BuildState {
-    fn set_step(&mut self, label: &'static str, state: Stage) {
+    pub fn set_step(&mut self, label: &'static str, state: Stage) {
         if let Some(existing) = self.steps.iter_mut().find(|(l, _)| *l == label) {
             existing.1 = state;
         } else {
@@ -133,9 +131,10 @@ fn start(s: &mut AppState) {
         let progress = Progress::new(move |ev: Event| {
             progress_handle.update(move |s: &mut AppState, _| apply_event(&mut s.build, ev));
         });
+        let out = loi_cli::build::paths(Some(workspace.clone())).map(|p| p.out);
         let result = loi_cli::build::run(BuildRequest {
             workspace: Some(workspace),
-            boards: vec![board],
+            boards: vec![board.clone()],
             steps: Vec::new(),
             jobs: None,
             generic_ramdisk: None,
@@ -143,6 +142,10 @@ fn start(s: &mut AppState) {
             rom: Some(rom),
             root: Some(root),
             progress,
+        });
+        // So the Flash screen can say which system these images are.
+        let result = result.and_then(|()| {
+            Images::mark(&out?, &board, Some(rom)).context("noting which system was built")
         });
         handle.update(move |s: &mut AppState, _| {
             s.build.running = false;
@@ -154,74 +157,144 @@ fn start(s: &mut AppState) {
     });
 }
 
-fn stage_badge(status: Option<Stage>, k: &Kit) -> El {
-    let (variant, label) = match status {
-        None => (BadgeVariant::Neutral, "Not started"),
-        Some(Stage::Started) => (BadgeVariant::Accent, "Running"),
-        Some(Stage::Done) => (BadgeVariant::Success, "Done"),
-        Some(Stage::Failed) => (BadgeVariant::Danger, "Failed"),
-    };
-    Badge::new(label).variant(variant).build(k)
+/// A step's mark: waiting, turning, done or failed.
+fn stage_mark(status: Option<Stage>, k: &Kit) -> El {
+    let e = el().key("mark").size(20.0, 20.0).radius(10.0).center();
+    match status {
+        None => e.border(1.5, k.c.border_base),
+        Some(Stage::Started) => e.child(
+            Spinner::new()
+                .size(18.0)
+                .color(Tone::Accent.color())
+                .build(k),
+        ),
+        Some(Stage::Done) => e
+            .fill(Tone::Good.color().alpha(0.18))
+            .child(icon(&icons::CHECK, 13.0).color(Tone::Good.color())),
+        Some(Stage::Failed) => e
+            .fill(Tone::Bad.color().alpha(0.18))
+            .child(icon(&icons::CLOSE, 13.0).color(Tone::Bad.color())),
+    }
 }
 
 fn checklist(s: &AppState, k: &Kit) -> El {
-    let mut c = col().gap(2.0).key("build-checklist");
-    for step in STEPS {
-        let status = s.build.status_of(step);
-        c = c.child(
-            ListRow::new(step_title(step))
+    col()
+        .key("build-checklist")
+        .w_full()
+        .gap(1.0)
+        .children(STEPS.iter().map(|&step| {
+            let status = s.build.status_of(step);
+            let ink = match status {
+                None => k.c.text_faint,
+                Some(Stage::Done) => k.c.text_muted,
+                Some(_) => k.c.text_base,
+            };
+            row()
                 .key(format!("step-{}", step_label(step)))
-                .trailing(stage_badge(status, k))
-                .build(k),
-        );
-    }
-    c
+                .h(34.0)
+                .gap(12.0)
+                .center_y()
+                .motion(Spring::SMOOTH)
+                .child(stage_mark(status, k))
+                .child(
+                    text(step_title(step))
+                        .font(if status == Some(Stage::Started) {
+                            style::LABEL
+                        } else {
+                            style::BODY
+                        })
+                        .color(ink),
+                )
+        }))
 }
 
-fn log_pane(s: &AppState, k: &Kit) -> El {
-    let mut c = col().gap(1.0).key("build-log");
-    if s.build.log.is_empty() {
-        c = c.child(text("No log yet.").font(k.ty.small).color(k.c.text_muted));
-    } else {
-        for line in &s.build.log {
-            c = c.child(text(line.clone()).font(k.ty.mono).color(k.c.text_muted));
-        }
-    }
-    c
+/// How many of the steps are done, for the pipeline and the button's caption.
+pub fn steps_done(s: &AppState) -> usize {
+    STEPS
+        .iter()
+        .filter(|&&step| s.build.status_of(step) == Some(Stage::Done))
+        .count()
 }
 
-pub fn screen(s: &AppState) -> El {
-    let k = kit();
-    let board = s.board.label();
-    let status = if s.build.running {
-        "Building..."
-    } else if s.build.done {
-        "Build finished."
-    } else if s.build.error.is_some() {
-        "Build failed."
-    } else {
-        "Not started."
+pub fn build_button(s: &AppState, k: &Kit) -> El {
+    let label = match (s.build.running, s.build.done || s.build.error.is_some()) {
+        (true, _) => "Building",
+        (false, true) => "Build again",
+        (false, false) => "Start build",
     };
-    let button = rune_kit::Button::new("Build")
-        .variant(rune_kit::ButtonVariant::Contrast)
-        .disabled(s.build.running)
-        .on_press(|s: &mut AppState| start(s))
-        .build(&k)
-        .key("build-start");
-    let mut body = col()
-        .gap(8.0)
-        .child(text(format!("Build {board} from source -- {status}")).font(k.ty.small).color(k.c.text_muted))
-        .child(button)
-        .child(checklist(s, &k));
-    if let Some(err) = &s.build.error {
-        body = body.child(
-            Callout::danger()
-                .title("Build failed")
-                .description(err.clone())
-                .build(&k),
-        );
-    }
-    body.child(log_pane(s, &k))
+    style::primary(
+        k,
+        "build-start",
+        label,
+        None,
+        !s.build.running && s.workspace.is_some(),
+        |s, _| start(s),
+    )
+}
+
+/// Steps on the left, log on the right.
+pub fn screen(s: &AppState, k: &Kit) -> El {
+    let (tone, note) = if s.build.running {
+        (
+            k.c.text_muted,
+            format!("{} of {} steps done", steps_done(s), STEPS.len()),
+        )
+    } else if s.build.done {
+        (Tone::Good.color(), "Build finished".to_owned())
+    } else if let Some(err) = &s.build.error {
+        (Tone::Bad.color(), err.clone())
+    } else {
+        (
+            k.c.text_muted,
+            "Needs about 300 GB free and a few hours.".to_owned(),
+        )
+    };
+    let plan = style::card(
+        k,
+        col()
+            .key("build-plan")
+            .w(224.0)
+            .h_full()
+            .min_h(0.0)
+            .padding(16.0)
+            .gap(12.0)
+            .child(
+                col()
+                    .key("build-plan-list")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .gap(10.0)
+                    .child(checklist(s, k))
+                    .child(
+                        style::prose(note, style::SMALL, tone)
+                            .max_lines(4)
+                            .key("build-note"),
+                    ),
+            )
+            .child(build_button(s, k)),
+    );
+    row()
+        .key("build-screen")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(14.0)
+        .child(plan)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .h_full()
+                .min_h(0.0)
+                .child(style::console(
+                    k,
+                    "build-log",
+                    &s.build.log,
+                    "The build log appears here",
+                )),
+        )
 }
 
 #[cfg(test)]
@@ -231,7 +304,7 @@ mod tests {
     #[test]
     fn screen_renders_for_the_default_state() {
         let s = AppState::default();
-        let _ = screen(&s);
+        let _ = screen(&s, style::kit());
     }
 
     #[test]
@@ -251,11 +324,23 @@ mod tests {
     fn apply_event_routes_step_log_and_ignores_device_and_write() {
         let mut b = BuildState::default();
 
-        apply_event(&mut b, Event::Step { step: "kernel", state: Stage::Started });
+        apply_event(
+            &mut b,
+            Event::Step {
+                step: "kernel",
+                state: Stage::Started,
+            },
+        );
         assert_eq!(b.status_of(Step::Kernel), Some(Stage::Started));
         assert_eq!(b.status_of(Step::Firmware), None);
 
-        apply_event(&mut b, Event::Step { step: "kernel", state: Stage::Done });
+        apply_event(
+            &mut b,
+            Event::Step {
+                step: "kernel",
+                state: Stage::Done,
+            },
+        );
         assert_eq!(b.status_of(Step::Kernel), Some(Stage::Done));
 
         apply_event(&mut b, Event::Log("hello".into()));
@@ -264,9 +349,17 @@ mod tests {
         apply_event(&mut b, Event::Device(loi_cli::progress::DeviceMode::Dfu));
         apply_event(
             &mut b,
-            Event::Write { label: "loi_system".into(), offset: 0, total: 1 },
+            Event::Write {
+                label: "loi_system".into(),
+                offset: 0,
+                total: 1,
+            },
         );
-        assert_eq!(b.log.len(), 1, "Device/Write events must not touch the log or steps");
+        assert_eq!(
+            b.log.len(),
+            1,
+            "Device/Write events must not touch the log or steps"
+        );
     }
 
     #[test]
@@ -286,14 +379,14 @@ mod tests {
         s.build.running = true;
         s.build.set_step("kernel", Stage::Done);
         s.build.set_step("firmware", Stage::Started);
-        let _ = screen(&s);
+        let _ = screen(&s, style::kit());
 
         s.build.running = false;
         s.build.done = true;
-        let _ = screen(&s);
+        let _ = screen(&s, style::kit());
 
         s.build.done = false;
         s.build.error = Some("boom".into());
-        let _ = screen(&s);
+        let _ = screen(&s, style::kit());
     }
 }

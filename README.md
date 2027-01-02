@@ -11,55 +11,95 @@ GPU-rendered UI framework.
 Functional, depending directly on [loi-cli](https://github.com/LinageOniPhone/loi-cli)
 (a sibling submodule, not a subprocess) for every real operation:
 
-- Board (`d221`/`d22`), ROM (LineageOS / Evolution X) and root
-  (none / KernelSU / Magisk) selection
-- Build-from-source (`loi_cli::build::run`), with a live per-step checklist
-  and log
-- Download-a-prebuilt-release (`loi_cli::release`), against GitHub Releases
-  on `loi-workspace` -- empty today until someone runs
+- **Guided** asks one question at a time: Phone, System, Root, Images, Flash,
+  Boot. The sidebar is the journey, with every answer so far written on it;
+  earlier steps can be pressed to go back.
+- **Advanced** is a workbench: the target is always editable in the sidebar,
+  Images, Flash and Boot sit side by side with their state, and the log, the
+  equivalent `loi` command and the files in `out/<board>/` stay in view.
+- Both are the same `AppState`, so switching loses nothing.
+
+What runs underneath:
+
+- Images from source (`loi_cli::build::run`) with a live checklist and log, or
+  from GitHub Releases (`loi_cli::release`) -- empty today until someone runs
   `scripts/publish-release.sh`
-- A live, animated DFU/device-state panel, polling independently of any
-  button press
-- Flash (`loi_cli::install::run`) and Boot (`loi_cli::launch::run`), each
-  with their own confirm modal / progress bar
-- A guided Beginner wizard (one step at a time) and an Advanced dashboard
-  (a persistent left rail, one section open at a time, every entry always
-  clickable -- not six cards stacked on one scrolling page), both over the
-  same `AppState`
+- Flash (`loi_cli::install::run`), after a confirmation, and Boot
+  (`loi_cli::launch::run`, always with the USB console)
+- A watcher (`dfu.rs`) that reads the phone's USB mode every 400 ms from startup
 
 No iPhone hardware or real build/flash run has exercised this GUI yet
 (everything above is verified through the test suite and headless
 rendering, per the section below) -- see `loi-workspace`'s `AGENTS.md` for
 the project's on-device testing rules once you do have a phone attached.
 
+## The DFU walkthrough
+
+Nothing opens it. On Flash and Boot the phone takes the whole stage and shows
+which button to press, with a countdown and the five steps checking themselves
+off. Everywhere else a smaller one sits on the right: until DFU is needed it
+loops as a labelled preview, so nobody is told to press anything early.
+
+`coach.rs` is the state machine, and it follows the real phone:
+
+| On USB | What happens |
+| --- | --- |
+| Nothing | Asks for the cable, and moves on when the phone appears |
+| iOS | Runs the steps |
+| iOS drops off during "hold Side" | That is the screen going black: moves on to Volume Down |
+| DFU | Success, from any step |
+| iOS comes back | Says what went wrong, then starts the next try |
+| Recovery or m1n1 | Walks back out to iOS first, then starts again |
+
+Button presses can't be seen over USB, so the clicks and the two timed holds
+run on the clock. The sequence and timings are the ones `loi_cli::launch`
+prints.
+
+## Choosing what to flash
+
+LineageOS or Evolution X can be picked on the Flash screen itself, in both
+modes. `loi build` and release downloads both write to the same
+`out/<board>/`, and `loi install` flashes whatever is there, so the GUI also
+records which system it put there (`images/.loi-gui-rom`, tied to that exact
+`system.img`):
+
+- It matches the pick: Flash is offered.
+- It's the other system: Flash is replaced by "Get the images".
+- It was built from a terminal: Flash is offered, and both the screen and the
+  confirmation say the app can't tell which system it is.
+
 ## Screenshots
 
-All four captured headlessly (see below) -- no display server involved.
+All captured headlessly (see below), from scenes with made-up state.
 
-| Beginner: pick your phone | Beginner: build or download |
+| `beginner-board` | `beginner-rom` |
 | --- | --- |
-| ![Beginner wizard, board step](docs/screenshots/beginner-board.png) | ![Beginner wizard, source step with build checklist](docs/screenshots/beginner-source.png) |
+| ![Guided, choosing the phone](docs/screenshots/beginner-board.png) | ![Guided, choosing the system](docs/screenshots/beginner-rom.png) |
 
-| Beginner: flash | Advanced dashboard |
+| `beginner-source` | `beginner-flash` |
 | --- | --- |
-| ![Beginner wizard, flash step](docs/screenshots/beginner-flash.png) | ![Advanced single-screen dashboard](docs/screenshots/advanced-dashboard.png) |
+| ![Guided, building the images](docs/screenshots/beginner-source.png) | ![Guided, Flash with the walkthrough on its first step](docs/screenshots/beginner-flash.png) |
 
-The "Workspace not found" phone-state label in these particular captures is
-expected, not a bug: each is a single headless frame taken before the
-background DFU-state poller (`dfu::poll_forever`, started from `main.rs`)
-has had a chance to run its first tick; in the real app it resolves within
-about a second of startup, or stays that way if no `loi-workspace.toml` is
-found above the current directory.
+| `dfu-walkthrough` | `dfu-ready` |
+| --- | --- |
+| ![The walkthrough asking for two buttons at once](docs/screenshots/dfu-walkthrough.png) | ![DFU detected](docs/screenshots/dfu-ready.png) |
 
-Reproduce them yourself (or regenerate after a UI change) with:
+| `dfu-recovery` | `flash-other-system` |
+| --- | --- |
+| ![The way back out of Recovery](docs/screenshots/dfu-recovery.png) | ![Evolution X picked while the images are LineageOS](docs/screenshots/flash-other-system.png) |
+
+| `advanced-dashboard` | `advanced-flash` |
+| --- | --- |
+| ![Advanced, mid-build](docs/screenshots/advanced-dashboard.png) | ![Advanced, mid-flash](docs/screenshots/advanced-flash.png) |
+
+Each file is named after its scene in `src/scenes.rs`. To regenerate them all:
 
 ```sh
 cargo build
-./target/debug/loi-gui --snap out.png --settle                        # Beginner, step 1 (default)
-./target/debug/loi-gui --scene wizard-source --snap out.png --settle  # Beginner, Source step
-./target/debug/loi-gui --scene wizard-flash --snap out.png --settle   # Beginner, Flash step
-./target/debug/loi-gui --scene advanced --snap out.png --settle       # Advanced dashboard
-./target/debug/loi-gui --list-scenes                                  # see all named scenes
+for f in docs/screenshots/*.png; do
+  ../target/debug/loi-gui --scene "$(basename "$f" .png)" --snap "$f" --settle
+done
+../target/debug/loi-gui --list-scenes   # the rest
 ```
 
 ## Building
@@ -84,88 +124,52 @@ own headless flags directly (debug builds only; release builds need the
 
 ```sh
 cargo build
-./target/debug/loi-gui --snap out.png --settle   # render one frame to a PNG
-./target/debug/loi-gui --tree tree.json --settle # dump the accessibility/layout tree
-./target/debug/loi-gui --script steps.json        # replay a scripted interaction
+../target/debug/loi-gui --snap out.png --settle   # render one frame to a PNG
+../target/debug/loi-gui --tree tree.json --settle # dump the accessibility/layout tree
+../target/debug/loi-gui --script steps.json        # replay a scripted interaction
 ```
 
 ## Styling
 
-Built on `rune-kit` (`Kit`, `Button`, `Card`, `Badge`, `Callout`, `ListRow`,
-`SegmentedControl`, `Switch`), not bare `rune_core::tok` -- see
-`.claude/skills/rune-ui-style/SKILL.md` at the `loi-workspace` root, grounded
-in how [anomalyco/opencode](https://github.com/anomalyco/opencode)'s own
-Rune UI styles itself. `src/style.rs` holds the one shared `kit()`/`panel()`
-helper every screen reaches for.
+OpenCode's own shipped theme, `rune_theme_opencode::kit(true)`, used flat: no
+gradients, glows or sheens. `src/style.rs` is the only place surfaces and
+buttons are defined, and every colour in the interface is a theme token
+(`phone_art.rs` has three more, for the pictures on the drawn phone's screen).
 
-`style::kit()` builds its `Kit` from **`rune-theme-opencode`**
-(`rune_theme_opencode::kit(true)`), OpenCode's own shipped rune-kit theme --
-not `Kit::neutral`, which is a grayscale placeholder with no accent color
-and identical `bg_deep`/`layer_01` fills, and was the reason earlier
-screenshots looked flat. `main.rs` also loads the theme's actual fonts
-(`rune_theme_opencode::{FONTS, FAMILIES}`: Inter + IBM Plex Mono) via
-`AppSpec`, and the window fills with `k.c.bg_deep` so panels (`layer_01`)
-read as visibly raised above it. This mirrors how `oneios-gui`, a sibling
-Rune app on the same OpenCode-derived look, themes itself.
+Depth is the theme's tonal ladder plus a 1 pt border:
 
-`style::panel` is a flat `layer_01` fill plus a thin `border_muted` ring --
-no drop shadow -- since stacking real elevation (`k.elevation.raised`) on
-every section is what made the page read as a pile of separate floating
-chips. Elevation is reserved for `style::overlay`, used only by things that
-should actually look raised above the page (the Flash confirm modal).
-`app.rs`'s `section()` also puts a section's heading *outside* its panel as
-a quiet muted label, matching `opencode`'s own `Section` shape, instead of
-baking the title into the card.
+| Surface | Token | Used for |
+| --- | --- | --- |
+| `well` | `bg_deep` | The phone stage, logs, the sidebar |
+| `page` | `bg_base` | The window |
+| `card` | `layer_01` | Options, action cards |
+| `lifted` | `layer_02`, `bg_accent` border | The selected card |
 
-The Advanced dashboard's rail-plus-single-section layout follows Nielsen
-Norman Group's wizard/tabs guidance (show a step list, keep the current
-step visibly distinct, and don't force a strict order once jumping between
-sections has real value) and the linear Device -> OS -> Storage -> ... flow
-Raspberry Pi Imager uses for the same kind of "flash an OS image" task.
+Blue means "this is where you are, or what to press". Green, amber and red only
+report the state of the phone or a task. Hierarchy comes from type and space,
+in the fonts the theme was designed with (Inter, IBM Plex Mono).
 
-Depth comes from a ladder of *tonal* surfaces (`bg_deep` window -> `bg_base`
-header/sidebar -> `layer_01` content panel -> `layer_02` nested/active
-state), not drop shadows on ordinary content -- per
-[Apple's HIG on materials and sidebars](https://developer.apple.com/design/human-interface-guidelines/materials)
-("darker materials tend to hide shadows, which reduces depth"; a macOS
-sidebar is its own full-height material, with rounded selected-item
-highlights sized around a 28pt row), Material 3's surface-elevation system
-(higher surfaces get a *lighter tone*, not just a bigger shadow), and
-[Linear's own redesign writeup](https://linear.app/now/how-we-redesigned-the-linear-ui)
-(they explored their whole elevation/hierarchy system in black-and-white
-opacity before adding color, and deliberately restrained how much accent
-color entered the palette). `style::sidebar` is the rail's own surface;
-`style::TITLE` (17pt/600 weight, `opencode`'s own `H1`) is the one hand-
-picked page-heading style `rune-kit`'s `Kit.ty` doesn't otherwise have
-(it tops out at `ui_medium`, 13pt).
+Motion explains a change: steps slide in, the sidebar highlight travels,
+buttons on the drawn phone move and ripple when they should be pressed, and
+progress bars follow a live value. Changes that come from the phone rather than
+a click need `tx.animated()`, or Rune lands them without motion.
 
-A horizontal numbered stepper (`app.rs::stepper_bar`, Material's "stepper"
-convention) replaced the old plain "Step N of M" text in Beginner mode, and
-both modes now show a persistent device-status card (`app.rs::
-device_status_card`, a `rune_kit::Card`) beside the step/section content so
-the window's full width is live information, not padding. A DFU-entry
-walkthrough (`dfu_walkthrough.rs`, a real `rune_kit::Dialog` overlay
-composed via `rune_kit::root`) opens automatically every time Flash is
-reached while the phone isn't already in DFU mode, and is reopenable from
-the device card; its six steps are the exact iPhone 8/X DFU sequence
-(ElcomSoft's and Redmondpie's own guides, matching `dfu.rs`'s existing
-single-line guidance broken into one action per step). Content transitions
-(`Transition::offset(...).combined(Transition::opacity())`) animate step/
-section swaps instead of hard-cutting.
+Ideas came from:
 
-One real layout bug worth remembering: `El::h_full()` is a rigid
-`height: 100%` of the parent, **not** flex-grow -- giving it to a non-sole
-child stacked in a `col()`/`row()` alongside fixed-size siblings makes it
-ignore those siblings' space entirely (it was sizing against the *whole*
-parent, not "parent minus my siblings"), silently pushing later siblings
-(here, the wizard's Back/Next row) off the bottom of the window. The fix is
-`El::grow(1.0)` (which the framework's own docs note sets flex-basis to 0
-and enables shrinking) on every element that must share space with fixed
-siblings, paired with `.min_h(0.0)` on it *and* on each nested child that
-also carries `.h_full()`/`.grow()`, since a flex item's default minimum
-content size is "auto" and can otherwise bubble up and force a larger size
-than the available space regardless of `grow`. `h_full()` alone is only
-safe on a container's sole/only child.
+- [Linear's redesign](https://linear.app/now/how-we-redesigned-the-linear-ui):
+  a quiet "inverted L" of navigation around the work, and very little accent
+  colour.
+- Raspberry Pi Imager 2.0
+  ([Linuxiac](https://linuxiac.com/raspberry-pi-imager-2-0-debuts-with-a-complete-ui-redesign/),
+  [The Register](https://www.theregister.com/2025/11/27/new_raspberry_pi_imager/)):
+  the same kind of job as a step-by-step wizard with the steps down the side.
+- `.claude/skills/rune-ui-style/SKILL.md` at the `loi-workspace` root, on how
+  [anomalyco/opencode](https://github.com/anomalyco/opencode) styles its UI.
+
+One layout rule worth remembering: `El::h_full()` is a rigid 100% of the
+parent, not "what's left". A child that shares a column with fixed siblings
+needs `.grow(1.0)` and `.min_h(0.0)`, on it and on each growing child inside
+it, or it pushes the siblings out of the window.
 
 ## Rune version pin
 

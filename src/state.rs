@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use loi_cli::lineage::Rom;
 use loi_cli::progress::DeviceMode;
 
+use crate::coach::{Coach, Link};
+
 /// The two iPhone X variants this project supports. Only `D221` is
 /// confirmed-working end to end per the workspace README/AGENTS.md; `D22`
 /// is listed and plumbed through the same CLI flags but has seen far less
@@ -20,8 +22,6 @@ pub enum Board {
 
 impl Board {
     /// The `--board` value `loi build`/`loi install`/`loi launch` expect.
-    /// Not called yet -- wired up by the Build/Install/Boot phases.
-    #[allow(dead_code)]
     pub fn id(self) -> &'static str {
         match self {
             Board::D221 => "d221",
@@ -29,10 +29,19 @@ impl Board {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    /// The number printed in Settings > General > About, which is how
+    /// someone who has never heard of `d221` can tell which phone they own.
+    pub fn model(self) -> &'static str {
         match self {
-            Board::D221 => "iPhone X (iPhone10,6 / d221)",
-            Board::D22 => "iPhone X (iPhone10,3 / d22)",
+            Board::D221 => "A1901",
+            Board::D22 => "A1865 or A1902",
+        }
+    }
+
+    pub fn identifier(self) -> &'static str {
+        match self {
+            Board::D221 => "iPhone10,6",
+            Board::D22 => "iPhone10,3",
         }
     }
 
@@ -60,13 +69,135 @@ pub enum RootChoice {
 impl RootChoice {
     /// The `--root` value `loi build` expects (`Magisk` needs no kernel
     /// change -- it patches the boot image afterwards, so it maps to the
-    /// same `"none"` kernel build as no root at all). Not called yet --
-    /// wired up by the Build phase.
-    #[allow(dead_code)]
+    /// same `"none"` kernel build as no root at all).
     pub fn build_flag(self) -> &'static str {
         match self {
             RootChoice::None | RootChoice::Magisk => "none",
             RootChoice::Kernelsu => "kernelsu",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RootChoice::None => "No root",
+            RootChoice::Kernelsu => "KernelSU",
+            RootChoice::Magisk => "Magisk",
+        }
+    }
+}
+
+pub fn rom_label(rom: Rom) -> &'static str {
+    match rom {
+        Rom::Lineage => "LineageOS",
+        Rom::Evolutionx => "Evolution X",
+    }
+}
+
+/// The `--rom` value `loi build` expects.
+pub fn rom_flag(rom: Rom) -> &'static str {
+    match rom {
+        Rom::Lineage => "lineage",
+        Rom::Evolutionx => "evolutionx",
+    }
+}
+
+/// Which of the files `loi install` needs are on disk for one board, as
+/// `dfu::poll_forever` last checked (the view itself never touches the disk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Images {
+    /// In the order of [`Images::names`].
+    pub have: [bool; 6],
+    /// Which system they are, if this app built or downloaded them.
+    pub rom: Option<Rom>,
+}
+
+/// The selected system against what is on disk. Every build and download
+/// lands in the same `out/<board>/`, and `loi install` writes whatever is
+/// there, so picking a system and having its images are separate facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stock {
+    /// The first disk check hasn't landed.
+    Checking,
+    Missing(Images),
+    /// Complete, but for the other system.
+    Other(Rom),
+    /// Complete, but made outside this app, so we can't say which system.
+    Unmarked,
+    Ready,
+}
+
+/// Beside the images: which system they are. See [`Images::mark`].
+const ROM_MARK: &str = "images/.loi-gui-rom";
+
+impl Images {
+    pub fn ready(self) -> bool {
+        self.have.iter().all(|&h| h)
+    }
+
+    pub fn present(self) -> usize {
+        self.have.iter().filter(|&&h| h).count()
+    }
+
+    pub fn total(self) -> usize {
+        self.have.len()
+    }
+
+    /// The files, relative to `out/<board>/`.
+    pub fn names(board: Board) -> [String; 6] {
+        [
+            "images/system.img".into(),
+            "images/vendor.img".into(),
+            "boot/linux".into(),
+            "boot/initrd".into(),
+            format!("boot/{}", board.dtb_name()),
+            format!("boot/{}", loi_cli::build::KERNEL_RELEASE),
+        ]
+    }
+
+    /// Ties a mark to one system.img, so a later `loi build` from a terminal
+    /// makes the mark stale instead of wrong.
+    fn stamp(dir: &Path) -> Option<String> {
+        let meta = std::fs::metadata(dir.join("images/system.img")).ok()?;
+        let at = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(format!("{}-{}", meta.len(), at.as_nanos()))
+    }
+
+    /// Records which system the images in `out/<board>/` are; `None` when
+    /// that isn't known.
+    pub fn mark(out: &Path, board: &str, rom: Option<Rom>) -> std::io::Result<()> {
+        let dir = out.join(board);
+        match (rom, Self::stamp(&dir)) {
+            (Some(rom), Some(stamp)) => {
+                std::fs::write(dir.join(ROM_MARK), format!("{} {stamp}", rom_flag(rom)))
+            }
+            _ => match std::fs::remove_file(dir.join(ROM_MARK)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    fn marked(dir: &Path) -> Option<Rom> {
+        let mark = std::fs::read_to_string(dir.join(ROM_MARK)).ok()?;
+        let (flag, stamp) = mark.split_once(' ')?;
+        if Self::stamp(dir)? != stamp {
+            return None;
+        }
+        [Rom::Lineage, Rom::Evolutionx]
+            .into_iter()
+            .find(|&r| rom_flag(r) == flag)
+    }
+
+    /// Checks exactly what `loi_cli::install::Inputs::locate` requires.
+    pub fn check(out: &Path, board: Board) -> Self {
+        let dir = out.join(board.id());
+        Self {
+            have: Self::names(board).map(|f| dir.join(f).is_file()),
+            rom: Self::marked(&dir),
         }
     }
 }
@@ -121,26 +252,40 @@ impl WizardStep {
         self.index().checked_sub(1).map(|i| Self::ALL[i])
     }
 
+    /// The question this step asks.
     pub fn title(self) -> &'static str {
         match self {
-            WizardStep::Board => "Pick your phone",
-            WizardStep::Rom => "Pick a ROM",
-            WizardStep::Root => "Root (optional)",
-            WizardStep::Source => "Build or download",
-            WizardStep::Flash => "Flash",
-            WizardStep::Boot => "Boot",
+            WizardStep::Board => "Which iPhone X do you have?",
+            WizardStep::Rom => "Choose your Android",
+            WizardStep::Root => "Do you want root access?",
+            WizardStep::Source => "Get the system images",
+            WizardStep::Flash => "Put it on the phone",
+            WizardStep::Boot => "Start Android",
         }
     }
 
-    /// Short (1-2 word) label for the Advanced dashboard's rail -- per
-    /// NN/g's "Tabs, Used Right" ("the fewer tabs, the better" / short
-    /// labels), distinct from `title()`'s longer Beginner-wizard phrasing.
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            WizardStep::Board => "On the phone: Settings, General, About, then tap Model Number.",
+            WizardStep::Rom => {
+                "Both are full Android systems. You can come back and change this later."
+            }
+            WizardStep::Root => "Most people don't need it. Leave it off if you're not sure.",
+            WizardStep::Source => "Build them on this computer, or download a finished release.",
+            WizardStep::Flash => {
+                "Follow the phone below. It moves on by itself as your iPhone does."
+            }
+            WizardStep::Boot => "The phone needs DFU mode once more, then Android takes over.",
+        }
+    }
+
+    /// One or two words, for navigation.
     pub fn rail_label(self) -> &'static str {
         match self {
-            WizardStep::Board => "Board",
-            WizardStep::Rom => "ROM",
+            WizardStep::Board => "Phone",
+            WizardStep::Rom => "System",
             WizardStep::Root => "Root",
-            WizardStep::Source => "Source",
+            WizardStep::Source => "Images",
             WizardStep::Flash => "Flash",
             WizardStep::Boot => "Boot",
         }
@@ -180,24 +325,25 @@ pub struct AppState {
     /// The loi-workspace root; auto-detected like `loi`'s own `--workspace`
     /// flag (nearest `loi-workspace.toml` above the current directory).
     pub workspace: Option<PathBuf>,
-    /// The phone's live USB mode, as `dfu.rs`'s background poll loop (started
-    /// from `main.rs`) last saw it. `None` means either no poll has landed
-    /// yet, or no `workspace` was found to poll from -- `dfu::panel`
-    /// distinguishes those two for the user instead of showing a
-    /// misleadingly specific phone state.
+    /// The phone's live USB mode, as `dfu::poll_forever` last saw it. `None`
+    /// with a `workspace` means nothing is plugged in; see `coach::Link`.
     pub device: Option<DeviceMode>,
-    /// Whether the DFU-entry walkthrough dialog (`dfu_walkthrough.rs`) is open. Opened
-    /// automatically every time the Flash step is reached while the phone isn't already in DFU
-    /// mode (per the user's "walkthrough each time" ask), and reopenable any time from the
-    /// device status card.
-    pub dfu_walkthrough_open: bool,
+    /// The always-on DFU walkthrough, ticked by `app::poll`.
+    pub coach: Coach,
+    /// Per board (`d221`, `d22`); `None` until the first disk check lands.
+    pub images: Option<[Images; 2]>,
     pub flash: TaskState,
+    /// The system the last flash was started with, and whether the images
+    /// were known to be that system.
+    pub flashed: Option<(Rom, bool)>,
     pub boot: TaskState,
     /// `download_tab`'s "Download prebuilt" flow: the release list fetch
     /// (`Ok(vec)` once loaded, `Err(message)` if the GitHub API call failed)
     /// and, separately, an in-progress asset download reusing `TaskState`
     /// the same way `flash`/`boot` do.
     pub releases: Option<Result<Vec<loi_cli::release::Release>, String>>,
+    /// A release list request is in flight.
+    pub releases_loading: bool,
     pub download: TaskState,
     /// "Build from source" progress; see `build_tab.rs`.
     pub build: crate::build_tab::BuildState,
@@ -213,16 +359,55 @@ impl Default for AppState {
             source: BuildSource::default(),
             wizard_step: WizardStep::default(),
             advanced_step: WizardStep::default(),
-            workspace: find_workspace_root(&std::env::current_dir().unwrap_or_default()),
+            workspace: detect_workspace(),
             device: None,
-            dfu_walkthrough_open: false,
+            coach: Coach::default(),
+            images: None,
             flash: TaskState::default(),
+            flashed: None,
             boot: TaskState::default(),
             releases: None,
+            releases_loading: false,
             download: TaskState::default(),
             build: crate::build_tab::BuildState::default(),
         }
     }
+}
+
+impl AppState {
+    pub fn link(&self) -> Link {
+        Link::new(self.workspace.is_some(), self.device)
+    }
+
+    /// Whether something on this computer is driving the phone right now.
+    pub fn busy(&self) -> bool {
+        self.flash.running || self.boot.running
+    }
+
+    /// The selected system against the images on disk.
+    pub fn stock(&self) -> Stock {
+        match self.board_images() {
+            None => Stock::Checking,
+            Some(i) if !i.ready() => Stock::Missing(i),
+            Some(i) => match i.rom {
+                None => Stock::Unmarked,
+                Some(rom) if rom == self.rom => Stock::Ready,
+                Some(rom) => Stock::Other(rom),
+            },
+        }
+    }
+
+    /// The selected board's images, once checked.
+    pub fn board_images(&self) -> Option<Images> {
+        self.images.map(|i| i[self.board as usize])
+    }
+}
+
+/// The workspace to use: the one around the current directory, or, started
+/// from a launcher with some other directory, the one this binary was built in.
+fn detect_workspace() -> Option<PathBuf> {
+    let from = |path: std::io::Result<PathBuf>| find_workspace_root(&path.ok()?);
+    from(std::env::current_dir()).or_else(|| from(std::env::current_exe()))
 }
 
 /// Same discovery rule as `loi`'s `--workspace` flag: the nearest ancestor
@@ -263,6 +448,40 @@ mod tests {
     }
 
     #[test]
+    fn images_are_ready_only_when_every_file_is_there() {
+        let out = std::env::temp_dir().join(format!("loi-gui-img-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        for dir in ["images", "boot"] {
+            std::fs::create_dir_all(out.join("d221").join(dir)).unwrap();
+        }
+        assert_eq!(Images::check(&out, Board::D221).present(), 0);
+        for file in [
+            "images/system.img",
+            "images/vendor.img",
+            "boot/linux",
+            "boot/initrd",
+            "boot/t8015-d221.dtb",
+            "boot/kernel.release",
+        ] {
+            assert!(!Images::check(&out, Board::D221).ready());
+            std::fs::write(out.join("d221").join(file), "").unwrap();
+        }
+        assert!(Images::check(&out, Board::D221).ready());
+        assert!(!Images::check(&out, Board::D22).ready());
+
+        // Whose images they are is known once marked, until they change.
+        let rom = || Images::check(&out, Board::D221).rom;
+        assert_eq!(rom(), None);
+        Images::mark(&out, "d221", Some(Rom::Evolutionx)).unwrap();
+        assert_eq!(rom(), Some(Rom::Evolutionx));
+        std::fs::write(out.join("d221/images/system.img"), "rebuilt").unwrap();
+        assert_eq!(rom(), None);
+        Images::mark(&out, "d221", None).unwrap();
+        assert_eq!(rom(), None);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
     fn finds_the_nearest_ancestor_workspace_manifest() {
         let base = std::env::temp_dir().join(format!("loi-gui-ws-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -275,10 +494,8 @@ mod tests {
         // nearest ancestor, regardless of whether that exact path exists --
         // same semantics as loi-cli's own `find_root`. Use a sibling outside
         // `base` entirely to exercise the "no manifest anywhere above" case.
-        let unrelated = std::env::temp_dir().join(format!(
-            "loi-gui-ws-test-unrelated-{}",
-            std::process::id()
-        ));
+        let unrelated =
+            std::env::temp_dir().join(format!("loi-gui-ws-test-unrelated-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&unrelated);
         std::fs::create_dir_all(&unrelated).unwrap();
         assert_eq!(find_workspace_root(&unrelated), None);
