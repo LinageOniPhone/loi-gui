@@ -61,6 +61,13 @@ fn step_title(step: Step) -> &'static str {
 const LOG_TAIL: usize = 2000;
 
 #[derive(Debug, Clone, Default)]
+pub struct StepProgressInfo {
+    pub percent: Option<f64>,
+    pub detail: Option<String>,
+    pub eta_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct BuildState {
     pub running: bool,
     pub done: bool,
@@ -68,6 +75,8 @@ pub struct BuildState {
     pub log: Vec<String>,
     /// Keyed by `step_label`; a step absent from this list hasn't started.
     steps: Vec<(&'static str, Stage)>,
+    /// Live percentage, ETA, and detail per step from `Event::StepProgress`.
+    progress: Vec<(&'static str, StepProgressInfo)>,
 }
 
 impl BuildState {
@@ -79,12 +88,39 @@ impl BuildState {
         }
     }
 
+    pub fn set_step_progress(
+        &mut self,
+        label: &'static str,
+        percent: Option<f64>,
+        detail: Option<String>,
+        eta_seconds: Option<u64>,
+    ) {
+        let info = StepProgressInfo {
+            percent,
+            detail,
+            eta_seconds,
+        };
+        if let Some(existing) = self.progress.iter_mut().find(|(l, _)| *l == label) {
+            existing.1 = info;
+        } else {
+            self.progress.push((label, info));
+        }
+    }
+
     fn status_of(&self, step: Step) -> Option<Stage> {
         let label = step_label(step);
         self.steps
             .iter()
             .find(|(l, _)| *l == label)
             .map(|(_, s)| *s)
+    }
+
+    fn progress_of(&self, step: Step) -> Option<&StepProgressInfo> {
+        let label = step_label(step);
+        self.progress
+            .iter()
+            .find(|(l, _)| *l == label)
+            .map(|(_, info)| info)
     }
 }
 
@@ -94,6 +130,12 @@ impl BuildState {
 pub fn apply_event(b: &mut BuildState, ev: Event) {
     match ev {
         Event::Step { step, state } => b.set_step(step, state),
+        Event::StepProgress {
+            step,
+            percent,
+            detail,
+            eta_seconds,
+        } => b.set_step_progress(step, percent, detail, eta_seconds),
         Event::Log(line) => {
             b.log.push(line);
             if b.log.len() > LOG_TAIL {
@@ -177,6 +219,16 @@ fn stage_mark(status: Option<Stage>, k: &Kit) -> El {
     }
 }
 
+fn format_eta_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 fn checklist(s: &AppState, k: &Kit) -> El {
     col()
         .key("build-checklist")
@@ -189,6 +241,19 @@ fn checklist(s: &AppState, k: &Kit) -> El {
                 Some(Stage::Done) => k.c.text_muted,
                 Some(_) => k.c.text_base,
             };
+            let title_text = if status == Some(Stage::Started)
+                && let Some(info) = s.build.progress_of(step)
+            {
+                match (info.percent, info.eta_seconds) {
+                    (Some(p), Some(eta)) if eta > 0 => {
+                        format!("{} ({p:.0}% · {})", step_title(step), format_eta_short(eta))
+                    }
+                    (Some(p), _) => format!("{} ({p:.0}%)", step_title(step)),
+                    _ => step_title(step).to_owned(),
+                }
+            } else {
+                step_title(step).to_owned()
+            };
             row()
                 .key(format!("step-{}", step_label(step)))
                 .h(34.0)
@@ -197,13 +262,14 @@ fn checklist(s: &AppState, k: &Kit) -> El {
                 .motion(Spring::SMOOTH)
                 .child(stage_mark(status, k))
                 .child(
-                    text(step_title(step))
+                    text(title_text)
                         .font(if status == Some(Stage::Started) {
                             style::LABEL
                         } else {
                             style::BODY
                         })
-                        .color(ink),
+                        .color(ink)
+                        .truncate(),
                 )
         }))
 }
@@ -235,10 +301,16 @@ pub fn build_button(s: &AppState, k: &Kit) -> El {
 /// Steps on the left, log on the right.
 pub fn screen(s: &AppState, k: &Kit) -> El {
     let (tone, note) = if s.build.running {
-        (
-            k.c.text_muted,
-            format!("{} of {} steps done", steps_done(s), STEPS.len()),
-        )
+        let active_detail = STEPS.iter().find_map(|&step| {
+            (s.build.status_of(step) == Some(Stage::Started))
+                .then(|| s.build.progress_of(step)?.detail.as_deref())
+                .flatten()
+        });
+        let summary = match active_detail {
+            Some(detail) => format!("{} of {} steps done · {detail}", steps_done(s), STEPS.len()),
+            None => format!("{} of {} steps done", steps_done(s), STEPS.len()),
+        };
+        (k.c.text_muted, summary)
     } else if s.build.done {
         (Tone::Good.color(), "Build finished".to_owned())
     } else if let Some(err) = &s.build.error {

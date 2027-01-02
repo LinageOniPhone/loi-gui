@@ -53,8 +53,8 @@ fn apply_event(task: Task, ev: Event) {
                 total,
             } => t.write = Some((label, offset, total)),
             // `dfu::poll_forever` already watches the device, whether or
-            // not a task runs; `Event::Step` belongs to the Build screen.
-            Event::Device(_) | Event::Step { .. } => {}
+            // not a task runs; `Event::Step`/`Event::StepProgress` belong to the Build screen.
+            Event::Device(_) | Event::Step { .. } | Event::StepProgress { .. } => {}
         }
     });
 }
