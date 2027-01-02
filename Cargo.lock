@@ -638,9 +638,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "loi-cli",
+ "loi-core",
  "rune",
  "rune-kit-core",
  "rune-theme-opencode",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,9 +1,11 @@
 //! Draws the DFU coach (`coach.rs`), two ways:
 //!
 //! - [`stage`]: the whole main area, on the Flash and Boot steps.
-//! - [`pane`]: the column beside everything else, always there.
+//! - [`pane`]: a column beside Advanced's log, on Flash and Boot.
 //!
-//! Neither has an "open" state. What is on screen follows from the phone.
+//! Both are only drawn while DFU mode is the next thing to do
+//! (`install_tab::focus`). Everywhere else [`line`] is all there is: whether a
+//! phone is connected, without moving.
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -24,7 +26,7 @@ pub fn mode(s: &AppState) -> (Tone, &'static str) {
     // Follow the phase where it says more than the raw link: mid-sequence,
     // "off USB" is progress, not a missing phone.
     match s.coach.phase {
-        Phase::Enter(4 | 5) if !s.coach.preview => return (Tone::Accent, "Screen off"),
+        Phase::Enter(4 | 5) => return (Tone::Accent, "Screen off"),
         Phase::Escape(_, 3) => return (Tone::Accent, "Restarting"),
         _ => {}
     }
@@ -64,12 +66,6 @@ fn says(c: &Coach) -> Says {
             "Watching USB".into(),
             "Plug in your iPhone",
             "Straight into this computer, not a hub. This moves on by itself as soon as it shows up.",
-        ),
-        Phase::Enter(i) if c.preview => (
-            Tone::Accent,
-            format!("Preview, step {i} of {}", ENTER.len() - 1),
-            ENTER[i].title,
-            ENTER[i].detail,
         ),
         Phase::Enter(0) => (
             Tone::Accent,
@@ -311,28 +307,6 @@ fn steps(k: &Kit, c: &Coach, tone: Tone) -> El {
 
 /// Pause and start over, when there is something to pause.
 fn controls(k: &Kit, c: &Coach) -> Option<El> {
-    if c.preview {
-        return Some(
-            row()
-                .key("coach-preview")
-                .w_full()
-                .gap(9.0)
-                .items_start()
-                .child(
-                    el().pt(2.0)
-                        .child(icon(&icons::INFO, 14.0).color(k.c.icon_muted)),
-                )
-                .child(
-                    style::prose(
-                        "No need to press anything yet. We'll do this together at Flash.",
-                        style::SMALL,
-                        k.c.text_faint,
-                    )
-                    .grow(1.0)
-                    .shrink(),
-                ),
-        );
-    }
     let bar = row().key("coach-controls").gap(8.0);
     match c.phase {
         Phase::Enter(_) | Phase::Escape(..) | Phase::Missed(_) => Some(
@@ -365,9 +339,30 @@ fn controls(k: &Kit, c: &Coach) -> Option<El> {
     }
 }
 
-/// The big one. `phone_h` is how tall the phone may be; `lower` replaces the
-/// step list (a running task's log, say).
-pub fn stage(s: &AppState, k: &Kit, phone_h: f32, lower: Option<El>) -> El {
+/// One still line for the sidebar: is a phone there, and in what mode.
+pub fn line(s: &AppState, k: &Kit) -> El {
+    let (tone, mode) = mode(s);
+    row()
+        .key("phone-line")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().size(14.0, 14.0)
+                .center()
+                .child(style::dot(tone, false)),
+        )
+        .child(
+            text("iPhone")
+                .font(style::SMALL)
+                .color(k.c.text_faint)
+                .grow(1.0),
+        )
+        .child(text(mode).font(style::SMALL).color(k.c.text_muted))
+}
+
+/// The big one. `phone_h` is how tall the phone may be.
+pub fn stage(s: &AppState, k: &Kit, phone_h: f32) -> El {
     let c = &s.coach;
     let says = says(c);
     let key = phase_key(c.phase);
@@ -397,7 +392,6 @@ pub fn stage(s: &AppState, k: &Kit, phone_h: f32, lower: Option<El>) -> El {
         top = top.child(ring);
     }
 
-    let has_lower = lower.is_some();
     let mut right = col()
         .key("coach-right")
         .grow(1.0)
@@ -407,8 +401,8 @@ pub fn stage(s: &AppState, k: &Kit, phone_h: f32, lower: Option<El>) -> El {
         .justify_center()
         .gap(18.0)
         .child(top)
-        .child(lower.unwrap_or_else(|| steps(k, c, says.tone)));
-    if let Some(bar) = controls(k, c).filter(|_| !has_lower) {
+        .child(steps(k, c, says.tone));
+    if let Some(bar) = controls(k, c) {
         right = right.child(bar);
     }
 
@@ -429,7 +423,7 @@ pub fn stage(s: &AppState, k: &Kit, phone_h: f32, lower: Option<El>) -> El {
     )
 }
 
-/// The one that is always there.
+/// The small one, beside the log.
 pub fn pane(s: &AppState, k: &Kit, phone_h: f32) -> El {
     let c = &s.coach;
     let says = says(c);

@@ -6,6 +6,7 @@ use loi_cli::lineage::Rom;
 use loi_cli::progress::{DeviceMode, StepState};
 
 use crate::coach::{Coach, Miss, Phase, Stuck};
+use crate::space::{FlashStage, Room};
 use crate::state::{AppState, BuildSource, Images, Mode, WizardStep};
 
 type Scene = (&'static str, fn(&mut AppState));
@@ -36,12 +37,16 @@ fn at(s: &mut AppState, step: WizardStep, device: Option<DeviceMode>, coach: Coa
     s.advanced_step = step;
     s.device = device;
     s.coach = coach;
+    s.room = Room::Said;
 }
 
 fn ios(s: &mut AppState, step: WizardStep) {
-    let mut coach = Coach::frozen(Phase::Enter(1), 1.2);
-    coach.preview = true;
-    at(s, step, Some(DeviceMode::Normal), coach);
+    at(
+        s,
+        step,
+        Some(DeviceMode::Normal),
+        Coach::frozen(Phase::Connect, 0.0),
+    );
 }
 
 fn building(s: &mut AppState) {
@@ -88,6 +93,31 @@ pub const ALL: &[Scene] = &[
         ios(s, WizardStep::Source);
         s.source = BuildSource::Download;
         s.releases = Some(Ok(vec![]));
+    }),
+    ("flash-make-room", |s| {
+        ios(s, WizardStep::Flash);
+        s.room = Room::Unasked;
+    }),
+    ("flash-checking", |s| {
+        at(
+            s,
+            WizardStep::Flash,
+            None,
+            Coach::frozen(Phase::Working, 1.0),
+        );
+        flashing(s);
+        s.flash_stage = FlashStage::Check;
+        s.flash.write = None;
+        s.flash.log.truncate(2);
+    }),
+    ("flash-no-room", |s| {
+        ios(s, WizardStep::Flash);
+        no_room(s);
+    }),
+    ("flash-already-installed", |s| {
+        ios(s, WizardStep::Flash);
+        no_room(s);
+        s.room = Room::Taken;
     }),
     ("dfu-connect", |s| {
         at(
@@ -208,6 +238,20 @@ pub const ALL: &[Scene] = &[
         s.mode = Mode::Advanced;
         flashing(s);
     }),
+    ("advanced-dfu", |s| {
+        at(
+            s,
+            WizardStep::Flash,
+            None,
+            Coach::frozen(Phase::Enter(4), 1.9),
+        );
+        s.mode = Mode::Advanced;
+    }),
+    ("advanced-no-room", |s| {
+        ios(s, WizardStep::Flash);
+        no_room(s);
+        s.mode = Mode::Advanced;
+    }),
     ("advanced-boot", |s| {
         at(
             s,
@@ -226,19 +270,30 @@ pub const ALL: &[Scene] = &[
     }),
 ];
 
+/// The wording of `loi_cli::install`'s own log.
 fn flashing(s: &mut AppState) {
     s.flash.running = true;
+    s.flash_stage = FlashStage::Write;
     s.flash.write = Some(("loi_system".into(), 1411 << 20, 2930 << 20));
     s.flash.log = [
         "Waiting for DFU mode (05ac:1227) without forcing Recovery Mode...",
         "DFU detected! Booting loi recovery...",
-        "recovery is up, reading the partition table",
-        "plan: loi_vendor 512 MiB, loi_system 2930 MiB in free space",
-        "plan: every existing partition unchanged",
-        "writing loi_vendor",
-        "loi_vendor verified",
-        "writing loi_system",
+        "/dev/nvme0n1 (table sha256:4be1...):",
+        "  keep   #1   Container      6..10485760",
+        "  create      loi_boot       10486016..10748159    1024 MiB",
+        "  create      loi_vendor     10748160..11010303    1024 MiB",
+        "  create      loi_system     11010304..12583167    6144 MiB",
+        "  create      loi_userdata   12583168..15624986   11882 MiB",
+        "partitions created: loi_boot, loi_vendor, loi_system, loi_userdata",
     ]
     .map(String::from)
     .to_vec();
+}
+
+fn no_room(s: &mut AppState) {
+    s.room = Room::Short {
+        required: 14 << 30,
+        available: (36 << 30) / 10,
+    };
+    s.flash.error = Some("insufficient free space".into());
 }

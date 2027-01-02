@@ -24,3 +24,7 @@ rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d76f10546e42156b41f57b42aee556b977b54ec3" }
 # Sibling submodule under the same loi-workspace checkout; see README.md.
 loi-cli = { path = "../loi-cli/crates/loi-cli" }
+# For the partition planner's typed error, sizes and disk snapshot; `space.rs`
+# reads them, it doesn't plan anything itself.
+loi-core = { path = "../loi-cli/crates/loi-core" }
+serde_json = "1.0"

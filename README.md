@@ -24,7 +24,7 @@ What runs underneath:
 - Images from source (`loi_cli::build::run`) with a live checklist and log, or
   from GitHub Releases (`loi_cli::release`) -- empty today until someone runs
   `scripts/publish-release.sh`
-- Flash (`loi_cli::install::run`), after a confirmation, and Boot
+- Flash (`loi_cli::install::run`), after making room and a confirmation, and Boot
   (`loi_cli::launch::run`, always with the USB console)
 - A watcher (`dfu.rs`) that reads the phone's USB mode every 400 ms from startup
 
@@ -35,10 +35,18 @@ the project's on-device testing rules once you do have a phone attached.
 
 ## The DFU walkthrough
 
-Nothing opens it. On Flash and Boot the phone takes the whole stage and shows
+It is on screen only while getting into DFU mode is the next thing to do:
+
+- **Flash**, once the images are there and you've said there is room on the
+  phone, until the phone is in DFU and the flash has it.
+- **Boot**, because `loi launch` starts from DFU mode too, until the phone has
+  left DFU for Android.
+
+Guided gives it the whole stage, Advanced a column beside the log. It shows
 which button to press, with a countdown and the five steps checking themselves
-off. Everywhere else a smaller one sits on the right: until DFU is needed it
-loops as a labelled preview, so nobody is told to press anything early.
+off. On every other screen the coach is neither drawn nor running, and the
+phone is one still line in the sidebar: connected or not, and in what mode.
+`install_tab::focus` is the one place that decides this.
 
 `coach.rs` is the state machine, and it follows the real phone:
 
@@ -54,6 +62,37 @@ loops as a labelled preview, so nobody is told to press anything early.
 Button presses can't be seen over USB, so the clicks and the two timed holds
 run on the clock. The sequence and timings are the ones `loi_cli::launch`
 prints.
+
+## Making room, and checking it
+
+Android goes into space outside APFS, the container iOS lives in. loi never
+resizes that container, so making the room is up to you, with the separate
+[Resize APFS](https://github.com/OrchardLinux/resize-apfs) tool on a jailbroken
+iOS. Flash is four parts, always shown above it:
+
+1. **Make room.** Says how much is needed (14 GiB with the default layout),
+   how to start Resize APFS for your iOS version (`orchard resize --amethyst`
+   and its siblings, from `orchard/routes.toml`), and asks whether it's done.
+   No DFU instructions before that.
+2. **DFU mode.** The walkthrough.
+3. **Check space.** `loi install` starts the loi recovery in the phone's memory
+   and plans against the real partition table. Nothing has been written.
+4. **Write.** Only if the plan fits.
+
+If it doesn't fit, Flash stops at part 1 with what the phone has against what
+it needs, and how to fix it. If the space is gone because Android is already
+installed, it says that instead and names the `loi install --update-system
+--update-vendor` command, since shrinking iOS would be the wrong advice.
+
+Why the check isn't before DFU mode: the partition table can only be read by
+`loi-agent inspect`, which runs in the recovery, which starts from DFU mode.
+`loi plan` and `loi install --dry-run` check without writing, but need that same
+snapshot as a file. So part 1 is your word, and part 3 is the real check.
+
+`space.rs` holds all of this. It plans nothing itself: it reads loi-cli's own
+`InsufficientFreeSpace` error, and tells part 3 from part 4 by loi-cli's log
+lines, as `install::run` has no event for them. A test runs loi-cli's own dry
+run to catch a change in the line that ends "nothing written".
 
 ## Choosing what to flash
 
@@ -76,9 +115,17 @@ All captured headlessly (see below), from scenes with made-up state.
 | --- | --- |
 | ![Guided, choosing the phone](docs/screenshots/beginner-board.png) | ![Guided, choosing the system](docs/screenshots/beginner-rom.png) |
 
-| `beginner-source` | `beginner-flash` |
+| `beginner-source` | `flash-make-room` |
 | --- | --- |
-| ![Guided, building the images](docs/screenshots/beginner-source.png) | ![Guided, Flash with the walkthrough on its first step](docs/screenshots/beginner-flash.png) |
+| ![Guided, building the images](docs/screenshots/beginner-source.png) | ![Flash asking for free space before anything else](docs/screenshots/flash-make-room.png) |
+
+| `beginner-flash` | `flash-checking` |
+| --- | --- |
+| ![Guided, Flash with the walkthrough on its first step](docs/screenshots/beginner-flash.png) | ![Checking the phone's free space, with nothing written yet](docs/screenshots/flash-checking.png) |
+
+| `flash-no-room` | `flash-already-installed` |
+| --- | --- |
+| ![Not enough free space, and how to make it](docs/screenshots/flash-no-room.png) | ![No space because Android is already installed](docs/screenshots/flash-already-installed.png) |
 
 | `dfu-walkthrough` | `dfu-ready` |
 | --- | --- |
@@ -88,9 +135,13 @@ All captured headlessly (see below), from scenes with made-up state.
 | --- | --- |
 | ![The way back out of Recovery](docs/screenshots/dfu-recovery.png) | ![Evolution X picked while the images are LineageOS](docs/screenshots/flash-other-system.png) |
 
-| `advanced-dashboard` | `advanced-flash` |
+| `advanced-dashboard` | `advanced-dfu` |
 | --- | --- |
-| ![Advanced, mid-build](docs/screenshots/advanced-dashboard.png) | ![Advanced, mid-flash](docs/screenshots/advanced-flash.png) |
+| ![Advanced, mid-build, with no phone pane](docs/screenshots/advanced-dashboard.png) | ![Advanced, Flash with the walkthrough beside the log](docs/screenshots/advanced-dfu.png) |
+
+| `advanced-flash` | |
+| --- | --- |
+| ![Advanced, mid-flash](docs/screenshots/advanced-flash.png) | |
 
 Each file is named after its scene in `src/scenes.rs`. To regenerate them all:
 
@@ -106,7 +157,7 @@ done
 
 This crate sits alongside `loi-cli` as a sibling submodule under the same
 `loi-workspace` checkout and depends on it directly
-(`loi-cli = { path = "../loi-cli/crates/loi-cli" }`).
+(`loi-cli = { path = "../loi-cli/crates/loi-cli" }`, and `loi-core` beside it).
 
 ```sh
 cargo build

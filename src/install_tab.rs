@@ -9,6 +9,9 @@
 //!
 //! Both tasks wait for DFU on their own, so either order works: get into DFU
 //! and press the button, or press it and then follow the coach.
+//!
+//! [`focus`] decides what fills the screen beside the button, and with it
+//! whether the coach is there at all: only while DFU mode is what's next.
 
 use std::thread;
 
@@ -23,27 +26,25 @@ use rune_theme_opencode::icons;
 use crate::app_handle;
 use crate::coach::Phase;
 use crate::coach_view;
+use crate::space::{self, FlashStage, Room};
 use crate::state::{AppState, Stock, TaskState, WizardStep, rom_label};
 use crate::style::{self, Tone};
 
-fn flash_state(s: &mut AppState) -> &mut TaskState {
-    &mut s.flash
-}
-
-fn boot_state(s: &mut AppState) -> &mut TaskState {
-    &mut s.boot
-}
-
-/// Applies one `Progress` event to whichever `TaskState` `which` selects, on
-/// the UI thread, via the global `AppHandle`. `which` is a plain `fn` pointer
-/// (not a closure), so it's trivially `Send + Sync + 'static` without having
-/// to smuggle anything else across the thread boundary.
-fn apply_event(which: fn(&mut AppState) -> &mut TaskState, ev: Event) {
+/// Applies one `Progress` event to `task`'s state, on the UI thread, via the
+/// global `AppHandle`.
+fn apply_event(task: Task, ev: Event) {
     let Some(handle) = app_handle::get() else {
         return;
     };
-    handle.update(move |s, _tx| {
-        let t = which(s);
+    handle.update(move |s, tx| {
+        if let Task::Flash = task {
+            let stage = s.flash_stage.after(&ev);
+            if stage != s.flash_stage {
+                s.flash_stage = stage;
+                tx.animated();
+            }
+        }
+        let t = task.state_mut(s);
         match ev {
             Event::Log(line) => t.log.push(line),
             Event::Write {
@@ -58,13 +59,15 @@ fn apply_event(which: fn(&mut AppState) -> &mut TaskState, ev: Event) {
     });
 }
 
-fn finish(which: fn(&mut AppState) -> &mut TaskState, result: anyhow::Result<()>) {
+/// Ends `task`. `room` is what the flash found out about the phone's space.
+fn finish(task: Task, result: anyhow::Result<()>, room: Option<Room>) {
     let Some(handle) = app_handle::get() else {
         return;
     };
     handle.update(move |s, tx| {
         tx.animated();
-        let t = which(s);
+        s.room = room.unwrap_or(s.room);
+        let t = task.state_mut(s);
         t.running = false;
         match result {
             Ok(()) => t.done = true,
@@ -94,12 +97,13 @@ fn start_flash(s: &mut AppState) {
     }
     s.flashed = Some((s.rom, s.stock() == Stock::Ready));
     begin(&mut s.flash);
+    s.flash_stage = FlashStage::default();
     let workspace = s.workspace.clone();
     let board = s.board.id().to_string();
     thread::spawn(move || {
-        let progress = Progress::new(move |ev| apply_event(flash_state, ev));
+        let progress = Progress::new(move |ev| apply_event(Task::Flash, ev));
         let result = loi_cli::install::run(InstallRequest {
-            workspace,
+            workspace: workspace.clone(),
             board,
             layout: Default::default(),
             dry_run_disk: None,
@@ -110,7 +114,11 @@ fn start_flash(s: &mut AppState) {
             yes: true,
             progress,
         });
-        finish(flash_state, result);
+        let room = result
+            .as_ref()
+            .err()
+            .and_then(|e| space::verdict(e, || space::has_android(workspace)));
+        finish(Task::Flash, result, room);
     });
 }
 
@@ -122,7 +130,7 @@ fn start_boot(s: &mut AppState) {
     let workspace = s.workspace.clone();
     let board = s.board.id().to_string();
     thread::spawn(move || {
-        let progress = Progress::new(move |ev| apply_event(boot_state, ev));
+        let progress = Progress::new(move |ev| apply_event(Task::Boot, ev));
         // AGENTS.md: always boot with the USB serial console when
         // testing/debugging, so full kernel + early-init logs land in
         // out/<board>/last-boot.log as well as this log pane.
@@ -139,11 +147,11 @@ fn start_boot(s: &mut AppState) {
             dry_run: false,
             progress,
         });
-        finish(boot_state, result);
+        finish(Task::Boot, result, None);
     });
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Task {
     Flash,
     Boot,
@@ -156,6 +164,68 @@ impl Task {
             Task::Boot => &s.boot,
         }
     }
+
+    fn state_mut(self, s: &mut AppState) -> &mut TaskState {
+        match self {
+            Task::Flash => &mut s.flash,
+            Task::Boot => &mut s.boot,
+        }
+    }
+}
+
+/// What a task's screen is about right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// Making room on the phone. DFU would be for nothing yet.
+    Room,
+    /// Getting the phone into DFU mode.
+    Coach,
+    /// The recovery is reading the phone's partition table.
+    Check,
+    /// Work on the phone, or its result.
+    Log,
+}
+
+pub fn focus(s: &AppState, task: Task) -> Focus {
+    let t = task.state(s);
+    match task {
+        Task::Flash if t.running => match s.flash_stage {
+            FlashStage::Dfu => Focus::Coach,
+            FlashStage::Check => Focus::Check,
+            FlashStage::Write => Focus::Log,
+        },
+        Task::Flash if t.done && !outdated(s, task) => Focus::Log,
+        Task::Flash if s.room != Room::Said || needs_images(s, task) => Focus::Room,
+        // `loi launch` has no stage to follow, but the phone has to leave DFU
+        // for it to get anywhere.
+        Task::Boot if t.running && s.coach.phase == Phase::Working => Focus::Log,
+        Task::Boot if t.done && !t.running => Focus::Log,
+        _ => Focus::Coach,
+    }
+}
+
+/// The line under the guided Flash title, which has to fit what's below it.
+pub fn flash_subtitle(s: &AppState) -> &'static str {
+    match focus(s, Task::Flash) {
+        Focus::Room => "Android goes next to iOS, so the phone needs space for both.",
+        Focus::Coach => WizardStep::Flash.subtitle(),
+        Focus::Check => "Leave the cable in. The phone drops off USB and comes back.",
+        Focus::Log if s.flash.running => "There's enough room. Leave the cable in until it's done.",
+        Focus::Log => "All done here.",
+    }
+}
+
+/// The flash in four parts, with the current one marked.
+fn track(s: &AppState, k: &Kit) -> El {
+    let (at, tone) = match focus(s, Task::Flash) {
+        Focus::Room if matches!(s.room, Room::Short { .. } | Room::Taken) => (0, Tone::Warn),
+        Focus::Room => (0, Tone::Accent),
+        Focus::Coach => (1, Tone::Accent),
+        Focus::Check => (2, Tone::Accent),
+        Focus::Log if s.flash.running => (3, Tone::Accent),
+        Focus::Log => (4, Tone::Good),
+    };
+    space::track(k, at, tone)
 }
 
 /// Flashing the selected system isn't possible with what's on disk.
@@ -179,6 +249,7 @@ pub fn button(s: &AppState, k: &Kit, task: Task) -> El {
             k,
             "install-start",
             match (t.running, again) {
+                (true, _) if s.flash_stage == FlashStage::Check => "Checking",
                 (true, _) => "Flashing",
                 (_, true) => "Flash again",
                 _ => "Flash",
@@ -208,6 +279,27 @@ pub fn summary(s: &AppState, task: Task) -> (Tone, &'static Icon, String, String
     let in_dfu = s.coach.phase == Phase::Ready;
     let rom = rom_label(s.rom);
     let current = !outdated(s, task);
+    if task == Task::Flash && !t.running && !(t.done && current) && !needs_images(s, task) {
+        match s.room {
+            Room::Short { .. } => {
+                return (
+                    Tone::Warn,
+                    &icons::WARNING,
+                    "Stopped: not enough free space".into(),
+                    "Nothing was written. Make room, then go through DFU mode again.".into(),
+                );
+            }
+            Room::Taken => {
+                return (
+                    Tone::Warn,
+                    &icons::WARNING,
+                    "Stopped: Android is already there".into(),
+                    "Nothing was written. To start it, skip to Boot.".into(),
+                );
+            }
+            _ => {}
+        }
+    }
     if let Some(err) = t.error.as_ref().filter(|_| current) {
         let title = match task {
             Task::Flash => "Flashing stopped",
@@ -241,6 +333,23 @@ pub fn summary(s: &AppState, task: Task) -> (Tone, &'static Icon, String, String
             format!("Writing {label}"),
             format!("{} of {} MB. Keep the cable in.", offset >> 20, total >> 20),
         );
+    }
+    if t.running && task == Task::Flash && s.flash_stage != FlashStage::Dfu {
+        return if s.flash_stage == FlashStage::Check {
+            (
+                Tone::Accent,
+                &icons::MAGNIFYING_GLASS,
+                "Checking free space".into(),
+                "Nothing is written until the phone has enough room.".into(),
+            )
+        } else {
+            (
+                Tone::Accent,
+                &icons::DOWNLOAD,
+                "Writing partitions".into(),
+                "There's enough room. Keep the cable in.".into(),
+            )
+        };
     }
     if t.running {
         return if matches!(s.coach.phase, Phase::Working | Phase::Ready) {
@@ -280,7 +389,7 @@ pub fn summary(s: &AppState, task: Task) -> (Tone, &'static Icon, String, String
                     rom_label(have),
                 ),
             ),
-            Stock::Unmarked => (
+            Stock::Unmarked if s.room == Room::Said => (
                 if in_dfu { Tone::Good } else { Tone::Accent },
                 &icons::DOWNLOAD,
                 format!("Flash the images in out/{}", s.board.id()),
@@ -297,6 +406,12 @@ pub fn summary(s: &AppState, task: Task) -> (Tone, &'static Icon, String, String
                     s.board.id()
                 ),
             ),
+            _ if s.room != Room::Said => (
+                Tone::Accent,
+                &icons::SLIDERS,
+                format!("Is there {} GiB free beside iOS?", space::needed_gib()),
+                "If you've already shrunk iOS, go on to DFU mode.".into(),
+            ),
             _ => (
                 if in_dfu { Tone::Good } else { Tone::Accent },
                 &icons::DOWNLOAD,
@@ -305,7 +420,7 @@ pub fn summary(s: &AppState, task: Task) -> (Tone, &'static Icon, String, String
                 } else {
                     format!("Flash {rom}")
                 },
-                "Goes into free space. iOS and everything on it stays.".into(),
+                "Checks the free space first. iOS and everything on it stays.".into(),
             ),
         },
         Task::Boot => (
@@ -365,6 +480,16 @@ pub fn action_card(s: &AppState, k: &Kit, task: Task) -> El {
             s.wizard_step = WizardStep::Source;
             s.advanced_step = WizardStep::Source;
         })
+    } else if s.workspace.is_some() && focus(s, task) == Focus::Room {
+        let label = match s.room {
+            Room::Unasked | Room::Said => "Yes, continue",
+            Room::Short { .. } => "I've made room",
+            Room::Taken => "Try again",
+        };
+        style::primary(k, "room-made", label, None, !s.busy(), |s, _| {
+            s.room = Room::Said;
+            s.flash = TaskState::default();
+        })
     } else {
         button(s, k, task)
     };
@@ -415,33 +540,52 @@ fn system_picker(s: &AppState, k: &Kit) -> El {
         ))
 }
 
-/// The guided Flash or Boot step: the coach, then the button. While the
-/// phone is being worked on the log takes the place of the button presses;
-/// after a failure they come straight back, because DFU again is what's next.
+/// The guided Flash or Boot step: whatever [`focus`] says, then the button.
 pub fn guided(s: &AppState, k: &Kit, task: Task, phone_h: f32) -> El {
-    let t = task.state(s);
-    let show_log = t.running && s.coach.phase == Phase::Working;
-    let log = show_log.then(|| {
-        col()
-            .key("stage-log")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(style::console(
-                k,
-                "task-log",
-                &t.log,
-                "Waiting for the first line",
-            ))
-    });
-    col()
+    let mut e = col()
         .key("guided-task")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .gap(14.0);
+    let mut phone_h = phone_h;
+    if task == Task::Flash {
+        e = e.child(track(s, k));
+        phone_h -= 38.0;
+    }
+    e.child(match focus(s, task) {
+        Focus::Room => space::panel(s, k),
+        Focus::Coach => coach_view::stage(s, k, phone_h),
+        Focus::Check => space::checking(s, k),
+        Focus::Log => console(s, k, task),
+    })
+    .child(action_card(s, k, task))
+}
+
+fn console(s: &AppState, k: &Kit, task: Task) -> El {
+    let empty = match task {
+        Task::Flash => "The flash log appears here",
+        Task::Boot => "Kernel and Android start-up logs appear here",
+    };
+    style::console(k, "task-log", &task.state(s).log, empty)
+}
+
+/// Flash or Boot in Advanced: the button, then the log. The coach, when it's
+/// needed, is beside them (`app::view`).
+pub fn advanced(s: &AppState, k: &Kit, task: Task) -> El {
+    let mut e = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
         .gap(14.0)
-        .child(coach_view::stage(s, k, phone_h, log))
-        .child(action_card(s, k, task))
+        .child(action_card(s, k, task));
+    if task == Task::Flash {
+        e = e.child(track(s, k));
+    }
+    e.child(match focus(s, task) {
+        Focus::Room => space::panel(s, k),
+        _ => console(s, k, task),
+    })
 }
 
 /// Asks before the only step that writes to the phone.
@@ -472,9 +616,14 @@ pub fn confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     }
     let body = body
         .child(fact(
+            &icons::MAGNIFYING_GLASS,
+            Tone::Accent,
+            "Starts a small recovery system over DFU and checks the phone's free space. If there isn't enough, it stops there with nothing written.",
+        ))
+        .child(fact(
             &icons::DOWNLOAD,
             Tone::Accent,
-            "Starts a small recovery system over DFU, then adds new partitions for Android (system, vendor and its data) in free space.",
+            "Then adds new partitions for Android (system, vendor and its data) in that space.",
         ))
         .child(fact(
             &icons::SHIELD,
@@ -541,6 +690,7 @@ mod tests {
         AppState {
             workspace: Some("/nowhere".into()),
             images: Some([images; 2]),
+            room: Room::Said,
             ..AppState::default()
         }
     }
@@ -583,6 +733,53 @@ mod tests {
         assert_eq!(summary(&s, Task::Boot).2, "Armed and waiting for DFU");
         s.coach.phase = Phase::Working;
         assert_eq!(summary(&s, Task::Boot).2, "Talking to the phone");
+    }
+
+    #[test]
+    fn the_coach_is_only_the_focus_while_dfu_is_next() {
+        let mut s = ready();
+        s.room = Room::Unasked;
+        assert_eq!(focus(&s, Task::Flash), Focus::Room);
+        s.room = Room::Said;
+        assert_eq!(focus(&s, Task::Flash), Focus::Coach);
+        // No images to flash: nothing to be in DFU for.
+        s.rom = Rom::Evolutionx;
+        assert_eq!(focus(&s, Task::Flash), Focus::Room);
+        s.rom = Rom::Lineage;
+        s.flash.running = true;
+        for (stage, want) in [
+            (FlashStage::Dfu, Focus::Coach),
+            (FlashStage::Check, Focus::Check),
+            (FlashStage::Write, Focus::Log),
+        ] {
+            s.flash_stage = stage;
+            assert_eq!(focus(&s, Task::Flash), want);
+        }
+        s.flash.running = false;
+        s.flash.done = true;
+        assert_eq!(focus(&s, Task::Flash), Focus::Log);
+        // Boot needs DFU once more, until the phone has left it.
+        assert_eq!(focus(&s, Task::Boot), Focus::Coach);
+        s.boot.running = true;
+        s.coach.phase = Phase::Working;
+        assert_eq!(focus(&s, Task::Boot), Focus::Log);
+    }
+
+    #[test]
+    fn too_little_space_is_explained_instead_of_quoted() {
+        let mut s = ready();
+        s.flash.error = Some("insufficient free space: need at least 15032385536 bytes".into());
+        s.room = Room::Short {
+            required: 14 << 30,
+            available: 3 << 30,
+        };
+        let (tone, _, title, detail) = summary(&s, Task::Flash);
+        assert_eq!(
+            (tone, title.as_str()),
+            (Tone::Warn, "Stopped: not enough free space")
+        );
+        assert!(detail.starts_with("Nothing was written"));
+        assert_eq!(focus(&s, Task::Flash), Focus::Room);
     }
 
     #[test]

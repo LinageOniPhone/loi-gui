@@ -2,10 +2,12 @@
 //! iPhone X into DFU mode, paced by a clock and corrected by what the phone
 //! is really doing on USB.
 //!
-//! It is always running. Nothing opens it: `app::poll` ticks it every frame
-//! with the device mode `dfu::poll_forever` last saw, and `coach_view.rs`
-//! draws whatever phase it is in. There is no UI code in this file, so every
-//! transition is unit-tested without a window.
+//! It runs only while DFU is what someone is about to do (`install_tab::focus`)
+//! or while a flash or boot has the phone. Then `app::poll` ticks it with the
+//! device mode `dfu::poll_forever` last saw, and `coach_view.rs` draws whatever
+//! phase it is in. Otherwise it rests, and starts from the top next time.
+//! There is no UI code in this file, so every transition is unit-tested
+//! without a window.
 //!
 //! What USB can and cannot tell us: button presses are invisible, so the
 //! short clicks and the two timed holds run on the clock. But the moment iOS
@@ -253,10 +255,8 @@ pub struct Coach {
     pub misses: u32,
     /// Started by hand with nothing on USB, so there is no drop to wait for.
     blind: bool,
-    /// The phone isn't needed yet; see [`Coach::rehearse`].
-    rehearsing: bool,
-    /// What's on screen is a demonstration: nobody should press anything.
-    pub preview: bool,
+    /// On screen, as of the last [`Coach::attend`].
+    shown: bool,
     /// Ignore the phone and the clock (documentation scenes).
     frozen: bool,
     /// The current beat's progress, 0 to 1. Live, so the bars and the ring
@@ -275,8 +275,7 @@ impl Default for Coach {
             paused: false,
             misses: 0,
             blind: false,
-            rehearsing: false,
-            preview: false,
+            shown: false,
             frozen: false,
             progress: Live::new(0.0),
             ring: Live::new([0.0, 0.0]),
@@ -313,9 +312,6 @@ impl Coach {
 
     /// Whole seconds left on a countdown, or `None` where the phone decides.
     pub fn seconds_left(&self) -> Option<u32> {
-        if self.preview {
-            return None;
-        }
         let secs = match self.phase {
             Phase::Missed(_) => MISS_SECS,
             _ => self.beat().filter(|b| !b.open_ended)?.secs,
@@ -333,21 +329,37 @@ impl Coach {
             )
     }
 
-    /// Before the Flash step there is nothing to put the phone in DFU for, so
-    /// with an iPhone sitting in iOS the steps loop as a demonstration rather
-    /// than as orders with a countdown. Anything the phone really does (DFU,
-    /// Recovery, going black under someone following along) is still live.
-    /// Leaving rehearsal starts the real thing from the top.
-    pub fn rehearse(&mut self, on: bool) {
-        if self.frozen || self.rehearsing == on {
+    /// Says whether the coach is on screen. Steps that ran on unseen, behind
+    /// another screen, start over when it comes back: nobody followed them.
+    pub fn attend(&mut self, shown: bool) {
+        if self.frozen || self.shown == shown {
             return;
         }
-        self.rehearsing = on;
-        if self.preview || matches!(self.phase, Phase::Enter(_)) {
-            self.preview = false;
-            self.paused = false;
-            self.enter(if on { Phase::Connect } else { Phase::Enter(0) });
+        self.shown = shown;
+        if shown && matches!(self.phase, Phase::Enter(_) | Phase::Missed(_)) {
+            self.reset();
         }
+    }
+
+    /// Nobody needs the phone in DFU now: forget the attempt and stop the
+    /// clock. True when that changed anything.
+    pub fn rest(&mut self, now: f64) -> bool {
+        if self.frozen {
+            return false;
+        }
+        self.now = now;
+        let moved = self.phase != Phase::Connect;
+        if moved {
+            self.reset();
+        }
+        moved
+    }
+
+    fn reset(&mut self) {
+        self.paused = false;
+        self.blind = false;
+        self.misses = 0;
+        self.enter(Phase::Connect);
     }
 
     pub fn toggle_pause(&mut self) {
@@ -394,9 +406,7 @@ impl Coach {
         if link == Link::Ios {
             self.blind = false;
         }
-        let was_preview = self.preview;
-        self.preview = self.rehearsing && link == Link::Ios;
-        let next = self.next(link, busy, was_preview);
+        let next = self.next(link, busy);
         if next == self.phase {
             self.publish();
             return false;
@@ -413,7 +423,7 @@ impl Coach {
         true
     }
 
-    fn next(&self, link: Link, busy: bool, was_preview: bool) -> Phase {
+    fn next(&self, link: Link, busy: bool) -> Phase {
         use Phase::*;
         let t = self.elapsed();
         let here = self.phase;
@@ -423,13 +433,6 @@ impl Coach {
             Link::NoWorkspace => NoWorkspace,
             Link::Dfu => Ready,
             Link::Gone | Link::Unknown | Link::M1n1 if handed_over => Working,
-            Link::Ios if self.preview => match here {
-                Enter(i) if t < ENTER[i].secs => here,
-                Enter(i) if i + 1 < ENTER.len() => Enter(i + 1),
-                _ => Enter(1),
-            },
-            // The demonstration had its screen black, not the phone.
-            Link::Gone if was_preview && !matches!(here, Enter(2 | 3)) => Connect,
             Link::Ios => match here {
                 Enter(i) if i >= AFTER_BLACK => Missed(Miss::Rebooted),
                 Enter(3) if t >= SIDE_LIMIT => Missed(Miss::StillOn),
@@ -517,30 +520,29 @@ mod tests {
     }
 
     #[test]
-    fn rehearsal_loops_without_misses_and_real_life_still_interrupts_it() {
+    fn resting_forgets_the_attempt_and_the_next_one_starts_from_the_top() {
         let (mut c, mut now) = (Coach::default(), 0.0);
-        c.rehearse(true);
-        let seen = run(&mut c, &mut now, 70.0, Link::Ios);
-        assert!(seen.iter().all(|p| matches!(p, Phase::Enter(1..=5))));
-        assert!(seen.iter().filter(|p| **p == Phase::Enter(1)).count() > 1);
-        assert!(c.preview && c.misses == 0 && c.seconds_left().is_none());
-        // Unplugging mid-demonstration is just unplugging.
-        while c.phase != Phase::Enter(5) {
-            run(&mut c, &mut now, 0.1, Link::Ios);
-        }
-        assert_eq!(run(&mut c, &mut now, 0.1, Link::Gone), [Phase::Connect]);
-        assert_eq!(run(&mut c, &mut now, 0.1, Link::Dfu), [Phase::Ready]);
+        c.attend(true);
+        run(&mut c, &mut now, 14.0, Link::Ios);
+        assert_eq!(c.phase, Phase::Enter(3));
+        c.attend(false);
+        assert!(c.rest(now));
+        assert!(!c.rest(now + 60.0) && !c.is_timed());
+        c.attend(true);
+        now += 60.0;
+        assert_eq!(run(&mut c, &mut now, 0.1, Link::Ios), [Phase::Enter(0)]);
     }
 
     #[test]
-    fn reaching_the_flash_step_starts_the_real_thing_from_the_top() {
+    fn steps_that_ran_unseen_behind_a_waiting_flash_start_over() {
         let (mut c, mut now) = (Coach::default(), 0.0);
-        c.rehearse(true);
-        run(&mut c, &mut now, 20.0, Link::Ios);
-        c.rehearse(false);
-        assert_eq!(c.phase, Phase::Enter(0));
-        run(&mut c, &mut now, 0.1, Link::Ios);
-        assert!(!c.preview && c.seconds_left().is_some());
+        run_busy(&mut c, &mut now, 14.0, Link::Ios, true);
+        assert_eq!(c.phase, Phase::Enter(3));
+        c.attend(true);
+        assert_eq!(
+            run_busy(&mut c, &mut now, 0.1, Link::Ios, true),
+            [Phase::Enter(0)]
+        );
     }
 
     #[test]

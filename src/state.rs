@@ -8,6 +8,7 @@ use loi_cli::lineage::Rom;
 use loi_cli::progress::DeviceMode;
 
 use crate::coach::{Coach, Link};
+use crate::space::{FlashStage, Room};
 
 /// The two iPhone X variants this project supports. Only `D221` is
 /// confirmed-working end to end per the workspace README/AGENTS.md; `D22`
@@ -328,11 +329,15 @@ pub struct AppState {
     /// The phone's live USB mode, as `dfu::poll_forever` last saw it. `None`
     /// with a `workspace` means nothing is plugged in; see `coach::Link`.
     pub device: Option<DeviceMode>,
-    /// The always-on DFU walkthrough, ticked by `app::poll`.
+    /// The DFU walkthrough, ticked by `app::poll` while it is needed.
     pub coach: Coach,
     /// Per board (`d221`, `d22`); `None` until the first disk check lands.
     pub images: Option<[Images; 2]>,
     pub flash: TaskState,
+    /// How far the running flash is.
+    pub flash_stage: FlashStage,
+    /// What is known about the space on the phone for Android.
+    pub room: Room,
     /// The system the last flash was started with, and whether the images
     /// were known to be that system.
     pub flashed: Option<(Rom, bool)>,
@@ -364,6 +369,8 @@ impl Default for AppState {
             coach: Coach::default(),
             images: None,
             flash: TaskState::default(),
+            flash_stage: FlashStage::default(),
+            room: Room::default(),
             flashed: None,
             boot: TaskState::default(),
             releases: None,

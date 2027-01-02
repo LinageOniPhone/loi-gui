@@ -15,6 +15,7 @@ mod download_tab;
 mod install_tab;
 mod phone_art;
 mod scenes;
+mod space;
 mod state;
 mod style;
 
