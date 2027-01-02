@@ -98,6 +98,11 @@ pub const ALL: &[Scene] = &[
         ios(s, WizardStep::Flash);
         s.room = Room::Unasked;
     }),
+    ("flash-make-room-detected", |s| {
+        ios(s, WizardStep::Flash);
+        s.room = Room::Unasked;
+        s.ios_major = Some(17);
+    }),
     ("flash-checking", |s| {
         at(
             s,

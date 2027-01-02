@@ -2,37 +2,169 @@
 //!
 //! Android goes into space outside APFS, the container iOS lives in, and loi
 //! never resizes that container. Making the room is the person's job, with the
-//! separate Resize APFS tool. This module asks for it before the DFU dance,
-//! and explains the result of the real check.
+//! separate Resize APFS tool (`space::start_resize` can run it for them). This
+//! module asks for it before the DFU dance, and explains the result of the
+//! real check.
 //!
-//! That check can't happen earlier than it does. The partition table is only
-//! readable from the loi recovery, and booting that takes DFU mode once.
-//! `loi_cli::install::run` then plans against the live table before it writes
-//! anything, and fails with `PartitionError::InsufficientFreeSpace` if there
-//! is too little room. Nothing here estimates or plans; it reads that error.
+//! The partition table is only readable from the loi recovery, and booting
+//! that takes DFU mode once. Two things can trigger that read: the flash
+//! itself (`loi_cli::install::run`, which plans against the live table right
+//! before writing and fails with `PartitionError::InsufficientFreeSpace` if
+//! there's too little room -- `verdict` reads that error), or `start_check`
+//! on its own, which asks for the same DFU dance just to find out, through
+//! `loi_cli::install::check`, without writing anything either way. The
+//! second lets someone confirm there's room (or how much more is needed)
+//! before they go try Resize APFS at all, instead of only learning it as a
+//! side effect of a flash that then has to be retried.
 
 use std::path::PathBuf;
+use std::thread;
 
-use loi_cli::install::{Device, Orchard};
-use loi_cli::progress::Event;
+use loi_cli::install::{CheckRequest, Device, Orchard};
+use loi_cli::progress::{Event, Progress};
+use loi_cli::resize::{ResizeAccess, ResizeRequest};
 use loi_core::partition::PartitionError;
 use loi_core::{DiskSnapshot, LABEL_SYSTEM, LABEL_USERDATA, LABEL_VENDOR, PartitionPlanRequest};
 use rune::{El, ScrollSpec, Spring, col, el, icon, row, text};
 use rune_kit::{CopyButton, Kit, Spinner};
 use rune_theme_opencode::icons;
 
-use crate::state::AppState;
+use crate::app_handle;
+use crate::state::{AppState, TaskState};
 use crate::style::{self, Tone};
 
 pub const RESIZE_APFS: &str = "https://github.com/OrchardLinux/resize-apfs";
 
 /// Orchard's ways to start Resize APFS on an iPhone X, by iOS version: the
 /// `[access.*]` ranges for its chip (t8015) in `orchard/routes.toml`.
-const ROUTES: [(&str, &str); 3] = [
-    ("iOS 15 and later", "orchard resize --palera1n"),
-    ("iOS 14", "orchard resize --checkra1n"),
-    ("iOS 12 and 13", "orchard resize --amethyst"),
+const ROUTES: [(&str, &str, ResizeAccess); 3] = [
+    ("iOS 15 and later", "orchard resize --palera1n", ResizeAccess::Palera1n),
+    ("iOS 14", "orchard resize --checkra1n", ResizeAccess::Checkra1n),
+    ("iOS 12 and 13", "orchard resize --amethyst", ResizeAccess::Amethyst),
 ];
+
+/// Runs Resize APFS for the person instead of making them paste the command
+/// into a terminal themselves. Streams into `s.resize.log` the same way
+/// `install_tab::start_flash` streams into `s.flash.log`.
+pub fn start_resize(s: &mut AppState, access: ResizeAccess) {
+    if s.busy() || s.workspace.is_none() {
+        return;
+    }
+    s.resize = TaskState {
+        running: true,
+        ..TaskState::default()
+    };
+    let workspace = s.workspace.clone();
+    thread::spawn(move || {
+        let progress = Progress::new(apply_resize_event);
+        let result = loi_cli::resize::run(ResizeRequest {
+            workspace,
+            access,
+            // The checkm8 routes wait for DFU entry themselves; give the
+            // person time to work through the button sequence.
+            wait: access.needs_dfu().then_some(120),
+            timeout: None,
+            progress,
+        });
+        finish_resize(result);
+    });
+}
+
+fn apply_resize_event(ev: Event) {
+    let Some(handle) = app_handle::get() else {
+        return;
+    };
+    handle.update(move |s, _| {
+        if let Event::Log(line) = ev {
+            s.resize.log.push(line);
+        }
+    });
+}
+
+fn finish_resize(result: anyhow::Result<()>) {
+    let Some(handle) = app_handle::get() else {
+        return;
+    };
+    handle.update(move |s, tx| {
+        tx.animated();
+        s.resize.running = false;
+        match result {
+            Ok(()) => s.resize.done = true,
+            Err(e) => {
+                let e = format!("{e:#}");
+                s.resize.log.push(format!("error: {e}"));
+                s.resize.error = Some(e);
+            }
+        }
+    });
+}
+
+/// Goes through DFU on its own just to read the real free space via
+/// `loi_cli::install::check` -- nothing is written either way, whether it
+/// fits or not. Sets `s.room` from the real numbers when it's done, the same
+/// as a flash attempt would, but without needing one.
+pub fn start_check(s: &mut AppState) {
+    if s.busy() || s.workspace.is_none() {
+        return;
+    }
+    s.check = TaskState {
+        running: true,
+        ..TaskState::default()
+    };
+    let workspace = s.workspace.clone();
+    let board = s.board.id().to_string();
+    thread::spawn(move || {
+        let progress = Progress::new(apply_check_event);
+        let result = loi_cli::install::check(CheckRequest {
+            workspace,
+            board,
+            layout: Default::default(),
+            no_boot: false,
+            busy_cpu: false,
+            progress,
+        });
+        finish_check(result);
+    });
+}
+
+fn apply_check_event(ev: Event) {
+    let Some(handle) = app_handle::get() else {
+        return;
+    };
+    handle.update(move |s, _| {
+        if let Event::Log(line) = ev {
+            s.check.log.push(line);
+        }
+    });
+}
+
+fn finish_check(result: anyhow::Result<loi_core::SpaceCheck>) {
+    let Some(handle) = app_handle::get() else {
+        return;
+    };
+    handle.update(move |s, tx| {
+        tx.animated();
+        s.check.running = false;
+        match result {
+            Ok(check) if check.fits() => {
+                s.check.done = true;
+                s.room = Room::Said;
+            }
+            Ok(check) => {
+                s.check.done = true;
+                s.room = Room::Short {
+                    required: check.required_bytes,
+                    available: check.available_bytes,
+                };
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                s.check.log.push(format!("error: {e}"));
+                s.check.error = Some(e);
+            }
+        }
+    });
+}
 
 /// What is known about the space for Android on the phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -198,7 +330,7 @@ fn heading(k: &Kit, tone: Tone, eyebrow: &str, title: &str, detail: String) -> E
         .child(style::prose(detail, style::LEAD, k.c.text_muted))
 }
 
-fn command(k: &Kit, label: &str, line: String) -> El {
+fn command(k: &Kit, label: &str, line: String, detected: bool) -> El {
     style::card(
         k,
         row()
@@ -218,9 +350,52 @@ fn command(k: &Kit, label: &str, line: String) -> El {
                     .shrink()
                     .wrap(),
             )
-            .child(text(label).font(style::SMALL).color(k.c.text_faint))
+            .child(
+                text(if detected {
+                    format!("{label} · this phone")
+                } else {
+                    label.into()
+                })
+                .font(if detected { style::SMALL_STRONG } else { style::SMALL })
+                .color(if detected { k.c.text_accent } else { k.c.text_faint }),
+            )
             .child(CopyButton::new(line).label("Copy command").build(k)),
     )
+}
+
+/// The one action for whichever route fits the phone that's plugged in, or
+/// an explanation of why there isn't one yet (no phone, or an iOS version
+/// nothing here is qualified for).
+fn auto_resize_action(s: &AppState, k: &Kit) -> El {
+    let running = s.resize.running;
+    let enabled = !s.busy() && s.workspace.is_some();
+    match s.ios_major.and_then(ResizeAccess::for_ios_major) {
+        Some(access) => row().w_full().justify_end().child(style::primary(
+            k,
+            "resize-auto",
+            if running {
+                "Running..."
+            } else {
+                "Do it for me"
+            },
+            Some(&icons::TERMINAL),
+            enabled,
+            move |s, _| start_resize(s, access),
+        )),
+        None => row().w_full().justify_end().child(
+            style::prose(
+                match s.ios_major {
+                    Some(major) => format!(
+                        "iOS {major} isn't covered by an automatic route yet; copy the closest command above if it's right for this phone."
+                    ),
+                    None => "Connect the iPhone over USB, still running iOS (not DFU mode), to detect its version and do this automatically.".into(),
+                },
+                style::SMALL,
+                k.c.text_faint,
+            )
+            .max_w(360.0),
+        ),
+    }
 }
 
 /// What the check measured.
@@ -257,8 +432,8 @@ fn figures(k: &Kit, required: u64, available: u64) -> El {
         ))
 }
 
-fn how_to_make_room(k: &Kit) -> El {
-    col()
+fn how_to_make_room(s: &AppState, k: &Kit) -> El {
+    let mut e = col()
         .key("room-how")
         .w_full()
         .gap(10.0)
@@ -268,28 +443,49 @@ fn how_to_make_room(k: &Kit) -> El {
                 .color(k.c.text_base),
         )
         .child(style::prose(
-            "A separate tool that you run yourself. It needs a jailbroken iOS, and each Orchard command here goes through a jailbreak that fits. Pick yours, and back up the phone first.",
+            "A separate tool, picked by your iOS version. Connect the iPhone and press \"Do it for me\" to run it from here, or copy a command for a terminal of your own. Either way it needs a jailbroken iOS, so back up the phone first.",
             style::BODY,
             k.c.text_muted,
         ))
-        .children(
-            ROUTES
-                .iter()
-                .map(|(ios, line)| command(k, ios, (*line).into())),
-        )
-        .child(
-            row().child(style::secondary(
+        .children(ROUTES.iter().map(|(ios, line, access)| {
+            command(
                 k,
-                "open-resize-apfs",
-                "Open Resize APFS on GitHub",
-                Some(&icons::ARROW_UP_RIGHT),
-                |_, tx| {
-                    // A fixed https link; failing to open it leaves the
-                    // commands above, so there is nothing to report.
-                    let _ = tx.open_url(RESIZE_APFS);
-                },
-            )),
-        )
+                ios,
+                (*line).into(),
+                s.ios_major.and_then(ResizeAccess::for_ios_major) == Some(*access),
+            )
+        }))
+        .child(auto_resize_action(s, k));
+    if s.resize.running || s.resize.done || s.resize.error.is_some() {
+        e = e.child(style::console(
+            k,
+            "resize-log",
+            &s.resize.log,
+            "Waiting for the first line",
+        ));
+        if let Some(err) = &s.resize.error {
+            e = e.child(text(err).font(style::SMALL).color(Tone::Bad.color()));
+        } else if s.resize.done {
+            e = e.child(
+                text("Done. Check space to confirm there's room now.")
+                    .font(style::SMALL_STRONG)
+                    .color(Tone::Good.color()),
+            );
+        }
+    }
+    e.child(
+        row().child(style::secondary(
+            k,
+            "open-resize-apfs",
+            "Open Resize APFS on GitHub",
+            Some(&icons::ARROW_UP_RIGHT),
+            |_, tx| {
+                // A fixed https link; failing to open it leaves the
+                // commands above, so there is nothing to report.
+                let _ = tx.open_url(RESIZE_APFS);
+            },
+        )),
+    )
 }
 
 fn how_to_update(s: &AppState, k: &Kit) -> El {
@@ -314,6 +510,7 @@ fn how_to_update(s: &AppState, k: &Kit) -> El {
                 "loi install --board {} --update-system --update-vendor",
                 s.board.id()
             ),
+            false,
         ))
 }
 
@@ -365,7 +562,7 @@ pub fn panel(s: &AppState, k: &Kit) -> El {
                 )
                 .child(
                     style::prose(
-                        "The space can't be read while iOS is running. It is checked on the phone after DFU mode, before anything is written.",
+                        "The space can't be read while iOS is running, but you don't have to guess: going through DFU mode now (without writing anything) tells you the real number.",
                         style::BODY,
                         k.c.text_muted,
                     )
@@ -373,10 +570,39 @@ pub fn panel(s: &AppState, k: &Kit) -> El {
                     .shrink(),
                 ),
         );
+        let can_press = !s.busy() && s.workspace.is_some();
+        if can_press || s.check.running {
+            left = left.child(row().child(style::secondary(
+                k,
+                "check-now",
+                if s.check.running {
+                    "Checking..."
+                } else {
+                    "Check now"
+                },
+                Some(&icons::MAGNIFYING_GLASS),
+                move |s, _| {
+                    if can_press {
+                        start_check(s);
+                    }
+                },
+            )));
+        }
+        if s.check.running || s.check.error.is_some() {
+            left = left.child(style::console(
+                k,
+                "check-log",
+                &s.check.log,
+                "Waiting for DFU mode",
+            ));
+            if let Some(err) = &s.check.error {
+                left = left.child(text(err).font(style::SMALL).color(Tone::Bad.color()));
+            }
+        }
     }
     let right = match s.room {
         Room::Taken => how_to_update(s, k),
-        _ => how_to_make_room(k),
+        _ => how_to_make_room(s, k),
     };
     style::well(
         k,
@@ -568,5 +794,35 @@ mod tests {
     fn a_near_miss_never_rounds_to_enough() {
         assert_eq!(gib(14 * GIB - 1, false), "13.9");
         assert_eq!(gib(14 * GIB, true), "14.0");
+    }
+
+    #[test]
+    fn start_resize_does_nothing_without_a_workspace_or_while_busy() {
+        let mut s = AppState {
+            workspace: None,
+            ..AppState::default()
+        };
+        start_resize(&mut s, ResizeAccess::Palera1n);
+        assert!(!s.resize.running, "no workspace: nothing should start");
+
+        s.workspace = Some("/nowhere".into());
+        s.flash.running = true;
+        start_resize(&mut s, ResizeAccess::Palera1n);
+        assert!(!s.resize.running, "busy flashing: resize shouldn't start too");
+    }
+
+    #[test]
+    fn start_check_does_nothing_without_a_workspace_or_while_busy() {
+        let mut s = AppState {
+            workspace: None,
+            ..AppState::default()
+        };
+        start_check(&mut s);
+        assert!(!s.check.running, "no workspace: nothing should start");
+
+        s.workspace = Some("/nowhere".into());
+        s.resize.running = true;
+        start_check(&mut s);
+        assert!(!s.check.running, "busy resizing: check shouldn't start too");
     }
 }

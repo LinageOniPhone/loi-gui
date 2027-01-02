@@ -73,7 +73,26 @@ iOS. Flash is four parts, always shown above it:
 1. **Make room.** Says how much is needed (14 GiB with the default layout),
    how to start Resize APFS for your iOS version (`orchard resize --amethyst`
    and its siblings, from `orchard/routes.toml`), and asks whether it's done.
-   No DFU instructions before that.
+   No DFU instructions before that. The commands are listed for copying into
+   your own terminal, but you don't have to pick one yourself: while the phone
+   is connected and still running iOS, `dfu::poll_forever` reads its version
+   over USB via `ideviceinfo` (no DFU, no jailbreak -- `loi_cli::resize::detect_ios_major`)
+   into `AppState.ios_major`, tags the matching command "this phone", and
+   turns that route into a single "Do it for me" button. `loi_cli::resize`
+   (`loi-cli/crates/loi-cli/src/resize.rs`) then shells out to that same
+   `orchard resize` for you, in-process on a background thread, streaming its
+   output the same way Flash's own log does (`space::start_resize`, mirroring
+   `install_tab::start_flash`). loi still never touches the APFS container
+   itself -- it only drives the separate Resize APFS app through `orchard`,
+   the same boundary `loi-core::partition`'s `APFS_PARTITION_TYPE_GUID` doc
+   comment describes.
+
+   A "Check now" button sits right under that, for going through DFU on its
+   own just to read the real free space (`loi_cli::install::check`, via
+   `space::start_check`) -- before committing to Resize APFS at all, or to
+   confirm a shrink actually worked without going all the way to a flash
+   attempt. Nothing is written either way, whether it fits or not; only
+   `s.room` changes, from the real numbers instead of a guess.
 2. **DFU mode.** The walkthrough.
 3. **Check space.** `loi install` starts the loi recovery in the phone's memory
    and plans against the real partition table. Nothing has been written.
@@ -84,10 +103,19 @@ it needs, and how to fix it. If the space is gone because Android is already
 installed, it says that instead and names the `loi install --update-system
 --update-vendor` command, since shrinking iOS would be the wrong advice.
 
-Why the check isn't before DFU mode: the partition table can only be read by
-`loi-agent inspect`, which runs in the recovery, which starts from DFU mode.
-`loi plan` and `loi install --dry-run` check without writing, but need that same
-snapshot as a file. So part 1 is your word, and part 3 is the real check.
+The partition table can only be read by `loi-agent inspect`, which runs in
+the recovery, which starts from DFU mode -- so both "Check now" and the real
+flash's part 3 pay that same one-time cost, through the same
+`install::enter_recovery` helper (shared so the exact same DFU-wait and
+"DFU detected!" log lines drive both). What's different is only whether
+anything gets written afterward: "Check now" (`install::check`) never does;
+the flash's part 4 does, once part 3's own fresh read confirms it still fits
+(the disk could have changed since). `ideviceinfo`'s disk-usage domain (the
+same mechanism behind iOS-version detection) can be read while iOS is still
+running, but it reports free space *inside* iOS's own filesystem, not free
+space *outside* the APFS container -- that distinction, and why it can't
+replace the real GPT read, is the reasoning "Check now" exists to act on
+rather than a heuristic layered on top of it.
 
 `space.rs` holds all of this. It plans nothing itself: it reads loi-cli's own
 `InsufficientFreeSpace` error, and tells part 3 from part 4 by loi-cli's log

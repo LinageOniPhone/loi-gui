@@ -329,6 +329,11 @@ pub struct AppState {
     /// The phone's live USB mode, as `dfu::poll_forever` last saw it. `None`
     /// with a `workspace` means nothing is plugged in; see `coach::Link`.
     pub device: Option<DeviceMode>,
+    /// The connected phone's iOS major version, read over USB while it's in
+    /// Normal mode (`dfu::poll_forever`, via `ideviceinfo`). `None` until a
+    /// trusted, booted phone has been seen; used to pick the Resize APFS
+    /// route automatically instead of asking (`space::how_to_make_room`).
+    pub ios_major: Option<u32>,
     /// The DFU walkthrough, ticked by `app::poll` while it is needed.
     pub coach: Coach,
     /// Per board (`d221`, `d22`); `None` until the first disk check lands.
@@ -338,6 +343,14 @@ pub struct AppState {
     pub flash_stage: FlashStage,
     /// What is known about the space on the phone for Android.
     pub room: Room,
+    /// An in-app run of `orchard resize` (see `space::start_resize`), so
+    /// "Make room" can do the shrink itself instead of only showing the
+    /// command to run in a separate terminal.
+    pub resize: TaskState,
+    /// An in-app run of `loi_cli::install::check` (see `space::start_check`):
+    /// goes through DFU on its own, just to read the real free space, before
+    /// committing to shrink iOS or to write partitions.
+    pub check: TaskState,
     /// The system the last flash was started with, and whether the images
     /// were known to be that system.
     pub flashed: Option<(Rom, bool)>,
@@ -366,11 +379,14 @@ impl Default for AppState {
             advanced_step: WizardStep::default(),
             workspace: detect_workspace(),
             device: None,
+            ios_major: None,
             coach: Coach::default(),
             images: None,
             flash: TaskState::default(),
             flash_stage: FlashStage::default(),
             room: Room::default(),
+            resize: TaskState::default(),
+            check: TaskState::default(),
             flashed: None,
             boot: TaskState::default(),
             releases: None,
@@ -388,7 +404,7 @@ impl AppState {
 
     /// Whether something on this computer is driving the phone right now.
     pub fn busy(&self) -> bool {
-        self.flash.running || self.boot.running
+        self.flash.running || self.boot.running || self.resize.running || self.check.running
     }
 
     /// The selected system against the images on disk.
